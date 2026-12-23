@@ -79,6 +79,7 @@ class Attempt:
     source_hash: str  # hash of the exact source sent to the service
     run_dir: str
     label: str = ""  # for a race, the value this attempt is testing
+    resumed_from: str = ""  # the run whose files this attempt started from
     need_gpu: bool = True
     time_limit: int = 1800
     queue_limit: int = 1200

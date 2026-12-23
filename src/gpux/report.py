@@ -55,12 +55,14 @@ def describe(attempt: Attempt) -> str:
     return f"{words} ({attempt.detail})" if attempt.detail else words
 
 
-def tip(result: dict, service: str) -> str:
+def tip(result: dict, service: str, run_id: str = "") -> str:
     """The single most useful thing to say about how the GPU was used."""
     gpus = result["gpus"]
     if result["oom"]:
         return "The GPU ran out of memory. Halve the batch size and try again."
     if result["timed_out"]:
+        if run_id:
+            return f"Time ran out. If your script saves checkpoints, continue it with: gpux resume {run_id}"
         return "Time ran out. Save checkpoints as you go, or raise --time-limit."
     if result["exit_code"] != 0 or not gpus:
         return ""
@@ -85,6 +87,8 @@ def card(attempt: Attempt, label: str) -> str:
     r = attempt.result
     folder = Path(attempt.run_dir) / attempt.service / attempt.attempt_id
     rows = [("Result", describe(attempt)), ("Ran on", label), ("Time", duration(r["seconds"]))]
+    if attempt.resumed_from:
+        rows.insert(1, ("From", f"run {attempt.resumed_from}"))
     for g in r["gpus"]:
         rows.append((
             "GPU",
@@ -99,7 +103,7 @@ def card(attempt: Attempt, label: str) -> str:
     if r["skipped"]:
         rows.append(("Skipped", ", ".join(r["skipped"][:5]) + " (too large, or packing ran out of time)"))
     rows.append(("Log", str(folder / "log.txt")))
-    advice = tip(r, attempt.service)
+    advice = tip(r, attempt.service, attempt.run_id)
     if advice:
         rows.append(("Tip", advice))
     return "\n".join(f"  {name:<8}{text}" for name, text in rows)

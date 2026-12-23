@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import select
 import sys
@@ -33,6 +34,8 @@ class Job:
     time_limit: int = 1800
     queue_limit: int = 1200
     label: str = ""
+    inputs: dict[str, bytes] = field(default_factory=dict)  # files from the run being continued
+    resumed_from: str = ""
 
 
 def say(text: str) -> None:
@@ -59,6 +62,7 @@ def make_attempt(backend: Backend, job: Job, run_id: str, run_dir: Path) -> tupl
         env=job.env,
         time_limit=job.time_limit,
         need_gpu=job.need_gpu,
+        inputs=job.inputs,
     )
     attempt = Attempt(
         attempt_id=attempt_id,
@@ -69,12 +73,37 @@ def make_attempt(backend: Backend, job: Job, run_id: str, run_dir: Path) -> tupl
         source_hash=remote.source_hash(payload),
         run_dir=str(run_dir),
         label=job.label,
+        resumed_from=job.resumed_from,
         need_gpu=job.need_gpu,
         time_limit=job.time_limit,
         queue_limit=job.queue_limit,
     )
     backend.store.save(attempt)
     return attempt, payload
+
+
+MANIFEST = "job.json"
+
+
+def write_manifest(run_dir: Path, kind: str, services: list[str], jobs: list[Job]) -> None:
+    """What was asked for, saved with the run so that `gpux resume` can ask
+    for the same again. Written before anything is submitted."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    data = {
+        "gpux": __import__("gpux").__version__,
+        "kind": kind,
+        "services": services,
+        "pip": [],
+        "resumed_from": jobs[0].resumed_from,
+        "jobs": [
+            {
+                "label": j.label, "script": j.script, "source": j.source, "args": j.args, "env": j.env,
+                "need_gpu": j.need_gpu, "time_limit": j.time_limit, "queue_limit": j.queue_limit,
+            }
+            for j in jobs
+        ],
+    }
+    (run_dir / MANIFEST).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 def hours_needed(job: Job) -> float:
@@ -315,6 +344,7 @@ def run(store: Store, job: Job, services: list[str]) -> int:
     run_dir = Path.cwd() / "runs" / run_id
     cancel = threading.Event()
     done: list[Attempt | None] = [None]
+    write_manifest(run_dir, "run", services, [job])
     snapshot, services = opening(store, job, services)
 
     def work():
@@ -444,20 +474,113 @@ def race(store: Store, jobs: list[Job], services: list[str], kind: str = "race")
     run_id = new_run_id()
     run_dir = Path.cwd() / "runs" / run_id
     cancel = threading.Event()
+    write_manifest(run_dir, kind, services, jobs)
     snapshot, services = opening(store, jobs[0], services)
     contest = Race(store, jobs, services, run_id, run_dir, cancel, snapshot)
     with store.lock_run(run_id):
         interrupted = supervise(contest.run, cancel)
     results = [(job.label, contest.attempts.get(job.label)) for job in jobs]
     table = report.race_table(results, kind)
-    if run_dir.exists():
-        (run_dir / f"{kind}.txt").write_text(table + "\n")
+    (run_dir / f"{kind}.txt").write_text(table + "\n")
     print(table)
     if any(a and a.unfinished for _, a in results):
         say(f"some jobs are unsettled. Look again: gpux check {run_id}")
     if interrupted:
         return 130
     return 0 if all(a and report.exit_code(a) == 0 for _, a in results) else 1
+
+
+class CannotResume(Exception):
+    pass
+
+
+def gather_inputs(folder: Path) -> tuple[dict[str, bytes], int]:
+    """Regular files under `folder`, read into memory, and their total size.
+    Symlinks and anything resolving outside the folder are left out."""
+    root = folder.resolve()
+    found: dict[str, bytes] = {}
+    for parent, _, names in os.walk(folder):
+        for name in names:
+            path = Path(parent) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            if not path.resolve().is_relative_to(root):
+                continue
+            found[str(path.relative_to(folder))] = path.read_bytes()
+    return found, sum(len(v) for v in found.values())
+
+
+def checkpoint_of(store: Store, run_id: str, label: str) -> tuple[dict[str, bytes], str]:
+    """The files a job left behind, or the reason it cannot be continued."""
+    attempts = [a for a in store.all(run_id) if a.label == label]
+    if not attempts:
+        return {}, "never ran"
+    a = attempts[-1]
+    store.recover(a)
+    if a.unfinished:
+        return {}, f"unfinished ({report.describe(a)}). Finish or clean it first: gpux check {run_id}"
+    if a.launch != st.FINISHED:
+        return {}, report.describe(a)
+    r = a.result
+    if r.get("download_failed"):
+        return {}, "its files were never downloaded"
+    if r["exit_code"] not in (0, remote.TIME_LIMIT_CODE):
+        return {}, f"exited with code {r['exit_code']}; fix the script and run it again"
+    if not r["files"]:
+        return {}, ""
+    folder = Path(a.run_dir) / a.service / a.attempt_id / "outputs"
+    if not folder.is_dir():
+        return {}, f"its files are not in {folder}"
+    inputs, total = gather_inputs(folder)
+    if total > remote.INPUT_LIMIT:
+        largest = sorted(inputs, key=lambda k: -len(inputs[k]))[:3]
+        sizes = ", ".join(f"{k} ({len(inputs[k]) / 1024**2:.1f} MiB)" for k in largest)
+        return {}, (f"its files total {total / 1024**2:.1f} MiB, more than the {remote.INPUT_LIMIT // 1024**2} MiB "
+                    f"gpux can carry. Largest: {sizes}. Save smaller checkpoints, or delete from {folder}")
+    return inputs, ""
+
+
+def plan_resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None):
+    """Everything needed to run the jobs again, checked before any service is
+    contacted. Raises CannotResume with the full list of reasons."""
+    run_dir = Path.cwd() / "runs" / run_id
+    manifest = run_dir / MANIFEST
+    if not manifest.exists():
+        if store.all(run_id):
+            raise CannotResume(f"run {run_id} was made before gpux could continue runs, so it has no job record")
+        raise CannotResume(f"no run called {run_id} in {run_dir.parent}")
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    jobs, problems = [], []
+    for j in data["jobs"]:
+        inputs, problem = checkpoint_of(store, run_id, j["label"])
+        if problem:
+            problems.append(f"{j['label'] or 'the job'}: {problem}")
+            continue
+        jobs.append(Job(
+            script=j["script"], source=j["source"], args=j["args"], env=j["env"], need_gpu=j["need_gpu"],
+            time_limit=time_limit or j["time_limit"], queue_limit=j["queue_limit"], label=j["label"],
+            inputs=inputs, resumed_from=run_id,
+        ))
+    if problems:
+        raise CannotResume("cannot continue run " + run_id + ":\n  " + "\n  ".join(problems))
+    return data["kind"], services or data["services"], jobs
+
+
+def resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None) -> int:
+    """Run the same jobs again, each starting with the files it saved."""
+    try:
+        with store.lock_run(run_id) as free:
+            if not free:
+                raise CannotResume(f"another gpux is working on run {run_id}")
+            kind, services, jobs = plan_resume(store, run_id, services, time_limit)
+    except CannotResume as e:
+        say(str(e))
+        return 1
+    carried = sum(len(j.inputs) for j in jobs)
+    say(f"continuing run {run_id} with {carried} saved file{'s' * (carried != 1)}")
+    if kind == "run":
+        return run(store, jobs[0], services)
+    return race(store, jobs, services, kind)
 
 
 def check(store: Store, run_id: str | None) -> int:
@@ -484,6 +607,8 @@ def check(store: Store, run_id: str | None) -> int:
                         except ServiceProblem as e:
                             print(f"  could not check: {e}")
                 label = BACKENDS[attempt.service].label + (f" [{attempt.label}]" if attempt.label else "")
+                if attempt.resumed_from:
+                    label += f" (continues {attempt.resumed_from})"
                 state = report.describe(attempt) if free else "another gpux is working on it"
                 print(f"  {label}: {state}")
                 if free and attempt.launch == st.FINISHED:

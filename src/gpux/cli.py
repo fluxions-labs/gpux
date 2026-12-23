@@ -109,6 +109,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("sweep", nargs="?", type=sweep, metavar="NAME=A,B,C", help="the values to try")
     p.add_argument("--vary", type=sweep, metavar="NAME=A,B,C", help="same as the positional form")
     p.add_argument("--seeds", type=seeds, metavar="N", help="run each job N times, as --seed 0 to --seed N-1")
+    p = commands.add_parser(
+        "resume", help="run a finished run again, starting from the files it saved",
+        description="Each job starts with the files it wrote last time, so a script that saves\n"
+                    "checkpoints continues where the time limit stopped it. Files must total under 10 MB.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("run_id")
+    p.add_argument("--on", choices=["auto", "kaggle", "colab"], help="where to run (default: as the run was)")
+    p.add_argument("--time-limit", type=time_limit, metavar="TIME", help="a new time limit for the script")
     p = commands.add_parser("check", help="look again at unfinished runs, without starting anything")
     p.add_argument("run_id", nargs="?")
     p = commands.add_parser("clean", help="remove VMs and notebooks that gpux can prove it created")
@@ -164,7 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if extra and args.command not in ("run", "race"):
-        parser.error("script arguments after -- only make sense with run and race")
+        parser.error("script arguments after -- only make sense with run and race"
+                     + ("; resume reuses the original ones" if args.command == "resume" else ""))
     if args.command == "race":
         if args.sweep is not None and args.vary is not None:
             parser.error("give the setting to vary once, not both as a positional and with --vary")
@@ -181,6 +191,11 @@ def main(argv: list[str] | None = None) -> int:
             return setup.quota(store)
         if args.command == "check":
             return scheduler.check(store, args.run_id)
+        if args.command == "resume":
+            services = None if args.on in (None, "auto") else [args.on]
+            if args.on == "auto":
+                services = ["kaggle", "colab"]
+            return scheduler.resume(store, args.run_id, services, args.time_limit)
         if args.command == "clean":
             if args.forget and not args.run_id:
                 parser.error("--forget needs a run ID")

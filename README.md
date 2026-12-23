@@ -8,6 +8,7 @@ gpux train.py                      run a script on a GPU
 gpux a.py b.py c.py                run several scripts, sharing both GPUs
 gpux race train.py lr=0.1,0.01     try several values on both services at once
 gpux race train.py --seeds 5       repeat a run with --seed 0..4 and see the mean
+gpux resume <run-id>               continue a run from the files it saved
 gpux check                         look again at unfinished runs
 gpux clean                         remove what gpux left on your accounts
 ```
@@ -52,6 +53,19 @@ Your script needs no changes. A few things help:
 It must be a single file. PyTorch, NumPy, pandas and scikit-learn are already installed on both services.
 
 Large files in the current folder, such as downloaded datasets, are packed too, smallest first, up to 500 MB on Colab and 2 GB on Kaggle. Download datasets to `/tmp` to leave them out.
+
+## Continuing a run
+
+Free GPUs stop at the time limit. If your script saves a checkpoint as it goes, `gpux resume <run-id>` runs it again with the files from `runs/<run-id>/` placed in its folder, so it can pick up where it stopped:
+
+```python
+if os.path.exists("model.pt"):
+    model.load_state_dict(torch.load("model.pt"))
+...
+torch.save(model.state_dict(), "model.pt")  # after every epoch
+```
+
+The run id is in the report card's `gpux resume` tip and in the `runs/` folder name. A race or queue resumes every job with its own files. The files travel inside the script gpux sends, so they must total under 10 MB per job; gpux refuses before contacting either service if they do not, and names the largest. Keep the service and time limit, or change them with `--on` and `--time-limit`.
 
 ## Good to know
 

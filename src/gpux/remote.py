@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
+import zipfile
 from typing import Any
 
 STARTED = "GPUX_STARTED"
@@ -30,6 +32,10 @@ FOLDERS = {
 # Colab's CLI downloads each file whole, through memory.
 MAX_OUTPUT_BYTES = {"colab": 500 * 1024**2, "kaggle": 2 * 1024**3}
 
+# Files carried back to the GPU by `gpux resume` travel inside the script
+# itself, so they must stay small. Raw bytes, before compression.
+INPUT_LIMIT = 10 * 1024**2
+
 
 def build(
     *,
@@ -45,7 +51,10 @@ def build(
     kill_grace: float = 10,
     package_limit: float = 300,
     max_output_bytes: int | None = None,
+    inputs: dict[str, bytes] | None = None,
 ) -> str:
+    """`inputs` maps a relative path to its content; the wrapper writes them
+    into the script's folder before it starts."""
     work, publish = folders or FOLDERS[service]
     config = {
         "attempt": attempt_id,
@@ -64,8 +73,23 @@ def build(
     encoded = base64.b64encode(json.dumps(config).encode()).decode()
     return (
         f"# Created by gpux. Attempt: {attempt_id}\n"
-        f'GPUX_CONFIG = "{encoded}"\n' + WRAPPER
+        f'GPUX_CONFIG = "{encoded}"\n'
+        f'GPUX_INPUTS = "{pack_inputs(inputs)}"\n' + WRAPPER
     )
+
+
+def pack_inputs(inputs: dict[str, bytes] | None) -> str:
+    """A zip of the inputs, base64 encoded once. Empty if there are none."""
+    if not inputs:
+        return ""
+    total = sum(len(data) for data in inputs.values())
+    if total > INPUT_LIMIT:
+        raise ValueError(f"inputs are {total / 1024**2:.1f} MiB; the most is {INPUT_LIMIT // 1024**2} MiB")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in sorted(inputs):
+            z.writestr(name, inputs[name])
+    return base64.b64encode(buffer.getvalue()).decode()
 
 
 def source_hash(text: str) -> str:
@@ -90,8 +114,8 @@ def find_marker(text: str, marker: str, attempt_id: str) -> dict[str, Any] | Non
 
 
 WRAPPER = r'''
-def gpux_main(config):
-    import codecs, json, os, re, select, shutil, signal, subprocess
+def gpux_main(config, inputs):
+    import base64, codecs, io, json, os, re, select, shutil, signal, subprocess
     import sys, threading, time, zipfile
 
     attempt = config["attempt"]
@@ -149,6 +173,16 @@ def gpux_main(config):
         return
 
     os.makedirs(out_dir, exist_ok=True)
+    if inputs:
+        # Files from an earlier run, placed where the script will look for them.
+        root = os.path.realpath(out_dir)
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(inputs))) as z:
+            for member in z.infolist():
+                target = os.path.realpath(os.path.join(out_dir, member.filename))
+                if not member.is_dir() and target.startswith(root + os.sep):
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with z.open(member) as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
     script_dir = os.path.join(work, "script")
     os.makedirs(script_dir, exist_ok=True)
     script = os.path.join(script_dir, config["script_name"])
@@ -344,5 +378,5 @@ def gpux_main(config):
 
 
 import base64 as _b64, json as _json
-gpux_main(_json.loads(_b64.b64decode(GPUX_CONFIG)))
+gpux_main(_json.loads(_b64.b64decode(GPUX_CONFIG)), GPUX_INPUTS)
 '''

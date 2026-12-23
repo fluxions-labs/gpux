@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2
+
+- Rewritten README, now on the PyPI page too: a quick start, what a script needs for a race or for seeds, and what to expect from Kaggle's queue.
+- Fixed a rare failure in the test suite. gpux itself works exactly as in 1.0.1.
+
 ## 1.0.1
 
 - On PyPI as `gpux-cli`: `pipx install gpux-cli`. The command is still `gpux`. If you installed 1.0.0 from GitHub, run `pipx uninstall gpux` first.

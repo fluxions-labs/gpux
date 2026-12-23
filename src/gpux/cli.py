@@ -125,6 +125,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--time-limit", type=time_limit, metavar="TIME", help="a new time limit for the script")
     p.add_argument("--pip", type=preflight.requirement, action="append", default=[], metavar="PACKAGE",
                    help="install another package there, besides those of the original run")
+    p.add_argument("--incomplete", action="store_true",
+                   help="continue even if some of the run's files never came back (packing skipped them)")
     p = commands.add_parser("check", help="look again at unfinished runs, without starting anything")
     p.add_argument("run_id", nargs="?")
     p = commands.add_parser("clean", help="remove VMs and notebooks that gpux can prove it created")
@@ -210,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
             services = None if args.on in (None, "auto") else [args.on]
             if args.on == "auto":
                 services = ["kaggle", "colab"]
-            return scheduler.resume(store, args.run_id, services, args.time_limit, args.pip)
+            return scheduler.resume(store, args.run_id, services, args.time_limit, args.pip, args.incomplete)
         if args.command == "clean":
             if args.forget and not args.run_id:
                 parser.error("--forget needs a run ID")
@@ -230,7 +232,8 @@ def main(argv: list[str] | None = None) -> int:
                 ]
             if args.seeds:
                 jobs = [
-                    dataclasses.replace(j, args=[*j.args, "--seed", str(i)], label=f"{j.label} seed={i}".strip())
+                    dataclasses.replace(j, args=[*j.args, "--seed", str(i)], group=j.label, seed=i,
+                                        label=f"{j.label} seed={i}".strip())
                     for j in jobs
                     for i in range(args.seeds)
                 ]

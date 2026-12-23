@@ -95,7 +95,7 @@ def dry_run(job, say: Callable[[str], None]) -> int:
         payload = remote.build(
             attempt_id="local", service="colab", script_name=Path(job.script).name, source=job.source,
             args=job.args, env=job.env, time_limit=limit, need_gpu=False, folders=(work, publish),
-            kill_grace=2, inputs=job.inputs,
+            kill_grace=2, inputs=job.inputs, check_size=False,  # nothing is uploaded, so no size limit applies
         )
         wrapper = Path(tmp, "wrapper.py")
         wrapper.write_text(payload, encoding="utf-8")

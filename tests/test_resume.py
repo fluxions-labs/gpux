@@ -41,7 +41,7 @@ def test_resume_carries_the_saved_file_back(world, here, capfd):
     assert (outputs(world.store.all()[0]) / "count.txt").read_text() == "1"
     assert cli.main(["resume", first]) == 0
     err = capfd.readouterr().err
-    assert f"continuing run {first} with 1 saved file" in err
+    assert f"continuing run {first} with its saved files (1 file, 0.0 MB)" in err
     new = [a for a in world.store.all() if a.run_id != first]
     assert len(new) == 1 and new[0].resumed_from == first
     assert new[0].result["metrics"]["count"] == "2"
@@ -98,7 +98,7 @@ def test_oversized_files_on_the_second_job_stop_everything_before_any_call(world
     before = len(world.calls())
     assert cli.main(["resume", run_id(world)]) == 1
     err = capfd.readouterr().err
-    assert "lr=0.2: its saved files are 8.0 MB" in err and "Colab's 9.5 MB" in err and "big.bin" in err
+    assert "lr=0.2: its saved files (2 files, 8.0 MB" in err and "Colab's 9.5 MB" in err and "big.bin" in err
     assert len(world.calls()) == before
     assert len(world.store.all()) == 2, "no new attempt was made"
 
@@ -110,7 +110,7 @@ def test_files_too_big_for_kaggle_move_the_whole_resume_to_colab(world, here, ca
     pushes = len(world.calls("kernels", "push"))
     assert cli.main(["resume", run_id(world)]) == 0
     err = capfd.readouterr().err
-    assert "lr=0.2 saved 2.0 MB, more than Kaggle's 1.0 MB scripts allow, so not using Kaggle" in err
+    assert "lr=0.2 saved 2 files, 2.0 MB, more than Kaggle's 1.0 MB scripts allow, so not using Kaggle" in err
     new = [a for a in world.store.all() if a.run_id != run_id(world)]
     assert len(new) == 2 and {a.service for a in new} == {"colab"}
     assert len(world.calls("kernels", "push")) == pushes
@@ -162,9 +162,34 @@ def test_arguments_after_dashes_are_refused(world, here):
 
 
 def test_build_refuses_a_script_the_service_would_not_take():
-    big = {"big": os.urandom(800_000)}  # about 1.07 MB once encoded
+    big = remote.pack_inputs({"big": os.urandom(800_000)})  # about 1.07 MB once encoded
     with pytest.raises(ValueError, match="Kaggle takes at most 1.0 MB"):
         remote.build(attempt_id="a", service="kaggle", script_name="t.py", source="", inputs=big)
     assert remote.build(attempt_id="a", service="colab", script_name="t.py", source="", inputs=big)
     assert remote.build(attempt_id="a", service="kaggle", script_name="t.py", source="", inputs=big, check_size=False)
     assert 'GPUX_INPUTS = ""' in remote.build(attempt_id="a", service="kaggle", script_name="t.py", source="")
+
+
+def test_files_that_packing_skipped_block_resume_unless_asked(world, here, capfd):
+    assert cli.main(["count.py"]) == 0
+    a = world.store.all()[0]
+    # As if the remote packer had run out of room or time for model.bin.
+    world.store.move(a, result={**a.result, "skipped": ["model.bin"], "complete": False})
+    before = len(world.calls())
+    assert cli.main(["resume", a.run_id]) == 1
+    err = capfd.readouterr().err
+    assert "packing skipped model.bin" in err and "start from scratch" in err and "--incomplete" in err
+    assert len(world.calls()) == before
+    assert cli.main(["resume", a.run_id, "--incomplete"]) == 0
+    assert world.store.all()[-1].result["metrics"]["count"] == "2"
+
+
+def test_packing_stops_early_and_stays_small_for_huge_outputs(world, here):
+    assert cli.main(["count.py"]) == 0
+    folder = outputs(world.store.all()[0])
+    random_file(folder / "a.bin", 4_000_000)
+    random_file(folder / "b.bin", 4_000_000)
+    random_file(folder / "c.bin", 4_000_000)
+    from gpux import scheduler
+    packed, note, too_big = scheduler.pack_outputs(folder)
+    assert too_big and packed == "" and "4 files, 12.0 MB" in note and "a.bin (4.0 MB)" in note

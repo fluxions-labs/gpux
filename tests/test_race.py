@@ -11,7 +11,7 @@ p = argparse.ArgumentParser(); p.add_argument("--lr", default="0"); p.add_argume
 p.add_argument("--seed", type=int, default=0); a = p.parse_args()
 time.sleep(0.3)
 print("n", a.n, "seed", a.seed)
-print(f"GPUX_METRIC accuracy={1 - float(a.lr) - a.seed / 100}")
+print(f"GPUX_METRIC accuracy={1 - float(a.lr.split('_')[0]) - a.seed / 100}")
 if a.seed == 2 and a.lr == "0.2":
     raise SystemExit(3)  # one seed of one setting diverges
 """
@@ -105,7 +105,7 @@ def test_seeds_repeat_every_setting_and_show_the_mean(world, race):
     assert "seed 2" in out
     summary = means(out)
     assert set(summary) == {"lr=0.1", "lr=0.3"}
-    assert "0.89 (3/3) *" in summary["lr=0.1"] and "0.69 (3/3)" in summary["lr=0.3"]
+    assert "0.89 (3/3; 0.88 to 0.9) *" in summary["lr=0.1"] and "0.69 (3/3; 0.68 to 0.7)" in summary["lr=0.3"]
     assert "*" not in summary["lr=0.3"]
 
 
@@ -113,8 +113,8 @@ def test_a_failed_seed_is_left_out_of_the_mean_and_its_group_cannot_win(world, r
     code, out, _ = race("lr=0.2,0.3", "--seeds", "3")
     assert code == 1  # lr=0.2 seed=2 exits 3, even though it printed a metric
     summary = means(out)
-    assert "(2/3)" in summary["lr=0.2"] and "*" not in summary["lr=0.2"]
-    assert "(3/3)" in summary["lr=0.3"]
+    assert "(2/3;" in summary["lr=0.2"] and "*" not in summary["lr=0.2"]
+    assert "(3/3;" in summary["lr=0.3"]
     assert not any("*" in row for row in summary.values()), "one complete group alone is not a winner"
 
 
@@ -148,3 +148,18 @@ def test_kaggle_rereads_its_balance_before_each_job(world, race):
     assert len(world.calls("kernels", "push")) == 1, "the second Kaggle job must see the lower balance"
     assert "0.5 GPU hours left, and this job could need 0.8" in err
     assert sum(a.launch == st.FINISHED for a in world.store.all()) == 4
+
+
+def test_groups_come_from_the_plan_not_from_label_text(world, race):
+    # Sweep values that themselves contain "seed=" stay separate settings.
+    code, out, _ = race("lr=0.1_seed=9,0.3_seed=9", "--seeds", "2")
+    summary = means(out)
+    assert set(summary) == {"lr=0.1_seed=9", "lr=0.3_seed=9"}
+
+
+def test_a_queue_of_scripts_named_like_seeds_gets_no_seed_summary(world, tmp_path, monkeypatch, capfd):
+    monkeypatch.chdir(tmp_path)
+    for name in ("seed=1.py", "seed=2.py"):
+        Path(name).write_text("print('GPUX_METRIC accuracy=0.5')")
+    assert cli.main(["run", "seed=1.py", "seed=2.py"]) == 0
+    assert "Mean over seeds" not in capfd.readouterr().out

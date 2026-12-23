@@ -68,6 +68,23 @@ def test_an_unreadable_balance_keeps_kaggle_first(world, script, capfd):
     assert "skipping Kaggle" in err
 
 
+def test_a_script_too_large_for_kaggle_falls_back_to_colab(world, script, capfd):
+    script(f"X = {'x' * 1_100_000!r}\nprint('BIG')")
+    assert cli.main(["train.py"]) == 0
+    err = capfd.readouterr().err
+    assert "skipping Kaggle: the script would be" in err and "Kaggle takes at most 1.0 MB" in err
+    assert last(world).service == "colab" and not world.calls("kernels", "push")
+
+
+def test_ordering_counts_the_pip_budget(world, script, capfd):
+    script()
+    world.scenario(quota=3.8)  # 30 min + 15 min packing leaves 3.05 h; with pip's 10 min, 2.88 h
+    assert cli.main(["train.py"]) == 0
+    assert last(world).service == "kaggle" and "Colab goes first" not in capfd.readouterr().err
+    assert cli.main(["train.py", "--pip", "timm"]) == 0
+    assert last(world).service == "colab" and "Colab goes first" in capfd.readouterr().err
+
+
 def test_an_explicit_service_ignores_the_reserve(world, script, capfd):
     script()
     world.scenario(quota=2.0)

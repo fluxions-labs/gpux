@@ -56,13 +56,14 @@ def build(
     kill_grace: float = 10,
     package_limit: float = 300,
     max_output_bytes: int | None = None,
-    inputs: dict[str, bytes] | None = None,
+    inputs: str = "",
     pip: list[str] | None = None,
     setup_limit: float = SETUP_LIMIT,
     check_size: bool = True,
 ) -> str:
-    """`inputs` maps a relative path to its content; the wrapper writes them
-    into the script's folder before it starts."""
+    """`inputs` is a zip, base64 encoded (see pack_inputs); the wrapper unpacks
+    it into the script's folder before the script starts. `check_size` is off
+    only to measure a script that may be too large."""
     work, publish = folders or FOLDERS[service]
     config = {
         "attempt": attempt_id,
@@ -84,7 +85,7 @@ def build(
     payload = (
         f"# Created by gpux. Attempt: {attempt_id}\n"
         f'GPUX_CONFIG = "{encoded}"\n'
-        f'GPUX_INPUTS = "{pack_inputs(inputs)}"\n' + WRAPPER
+        f'GPUX_INPUTS = "{inputs}"\n' + WRAPPER
     )
     size = len(payload.encode())
     if check_size and size > PAYLOAD_LIMIT[service]:
@@ -98,7 +99,8 @@ def too_large(service: str, size: int) -> str:
 
 
 def pack_inputs(inputs: dict[str, bytes] | None) -> str:
-    """A zip of the inputs, base64 encoded once. Empty if there are none."""
+    """A zip of small in-memory inputs, base64 encoded once. For files on
+    disk use scheduler.pack_outputs, which streams and stops at a limit."""
     if not inputs:
         return ""
     buffer = io.BytesIO()
@@ -194,25 +196,53 @@ def gpux_main(config, inputs):
         command = [sys.executable, "-m", "pip", "install", "-q", "--"] + config["pip"]
         if "GPUX_FAKE_PIP" in os.environ:  # tests only: imitate pip
             command = [sys.executable, "-c", FAKE_PIP, os.environ["GPUX_FAKE_PIP"]]
-        lines = []
-        failed = ""
+        lines, failed = [], ""
         try:
-            pip = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            timer = threading.Timer(config["setup_limit"], pip.kill)
-            timer.start()
-            for line in pip.stdout:
-                print(line, end="", flush=True)
-                seen["newline"] = line.endswith("\n")
-                lines.append(line.rstrip("\n"))
-            pip.wait()
-            if timer.is_alive():
-                timer.cancel()
-            else:
+            # Its own process group, so a build step pip started cannot outlive
+            # the deadline or keep the pipe open after pip itself has exited.
+            pip = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
+            )
+        except OSError as e:
+            pip, failed = None, "could not run pip: %s" % e
+        if pip is not None:
+            fd = pip.stdout.fileno()
+            os.set_blocking(fd, False)
+            deadline = time.monotonic() + config["setup_limit"]
+            pipe_open = True
+
+            def read_pip(wait):
+                """Forward one chunk; False at end of file."""
+                if select.select([fd], [], [], wait)[0]:
+                    data = os.read(fd, 65536)
+                    if not data:
+                        return False
+                    text = data.decode("utf-8", errors="replace")
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                    seen["newline"] = text.endswith("\n")
+                    lines.extend(text.splitlines())
+                return True
+
+            while pipe_open and time.monotonic() < deadline:
+                pipe_open = read_pip(0.2)
+                if pipe_open and pip.poll() is not None:
+                    # pip has exited. Anything still writing is a child it left
+                    # behind: drain for a moment, then stop waiting for it.
+                    drain_by = time.monotonic() + 2
+                    while pipe_open and time.monotonic() < min(drain_by, deadline):
+                        pipe_open = read_pip(0.1)
+                    break
+            if time.monotonic() >= deadline and pip.poll() is None:
                 failed = "pip did not finish within %d seconds" % config["setup_limit"]
+            try:
+                os.killpg(pip.pid, signal.SIGKILL)  # pip's leftovers, or pip itself on timeout
+            except (ProcessLookupError, PermissionError):
+                pass
+            pip.wait()
+            pip.stdout.close()
             if not failed and pip.returncode != 0:
                 failed = "\n".join(lines[-3:]) or "pip exited with code %d" % pip.returncode
-        except OSError as e:
-            failed = "could not run pip: %s" % e
         if failed:
             report = {
                 "status": "setup_failed", "reason": "pip", "detail": failed, "pip": config["pip"],
@@ -441,6 +471,9 @@ if mode.startswith("slow:"):
 elif mode == "fail":
     print("ERROR: No matching distribution found for nosuchpkg")
     sys.exit(1)
+elif mode.startswith("hang-child:"):
+    import subprocess
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%s)" % mode[11:]])  # keeps our stdout
 print("Successfully installed", flush=True)
 """
 

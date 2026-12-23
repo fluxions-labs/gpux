@@ -81,6 +81,8 @@ class Attempt:
     source_hash: str  # hash of the exact source sent to the service
     run_dir: str
     label: str = ""  # for a race, the value this attempt is testing
+    group: str = ""  # the setting a seeded job belongs to; "" when not seeded
+    seed: int | None = None
     resumed_from: str = ""  # the run whose files this attempt started from
     pip: list[str] = field(default_factory=list)  # packages installed before the script
     need_gpu: bool = True

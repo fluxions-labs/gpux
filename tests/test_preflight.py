@@ -35,10 +35,10 @@ def here(world, tmp_path, monkeypatch):
 
 
 def test_unknown_imports_warn_but_do_not_block(world, here, capfd):
-    Path("t.py").write_text("try:\n    import timm\nexcept ImportError:\n    pass\nprint('ok')")
+    Path("t.py").write_text("try:\n    import nosuchmod_gpux\nexcept ImportError:\n    pass\nprint('ok')")
     assert cli.main(["t.py"]) == 0
-    assert "imports timm, which may not be installed there. Add --pip timm" in capfd.readouterr().err
-    assert cli.main(["t.py", "--pip", "timm"]) == 0
+    assert "imports nosuchmod_gpux, which may not be installed there. Add --pip nosuchmod_gpux" in capfd.readouterr().err
+    assert cli.main(["t.py", "--pip", "nosuchmod_gpux"]) == 0
     assert "may not be installed" not in capfd.readouterr().err
 
 
@@ -133,3 +133,30 @@ def test_local_takes_one_script(world, here):
     Path("b.py").write_text("")
     with pytest.raises(SystemExit):
         cli.main(["a.py", "b.py", "--local"])
+
+
+def test_a_child_that_pip_leaves_behind_does_not_hold_setup_open(world, here, monkeypatch):
+    monkeypatch.setenv("GPUX_FAKE_PIP", "hang-child:30")  # pip exits at once; its child keeps the pipe
+    monkeypatch.setenv("GPUX_SETUP_LIMIT", "20")
+    Path("t.py").write_text("print('HELLO')")
+    import time
+    start = time.monotonic()
+    assert cli.main(["t.py", "--pip", "timm", "--on", "kaggle"]) == 0
+    assert time.monotonic() - start < 15, "setup must end a moment after pip does, not when its child does"
+    assert world.store.all()[0].launch == st.FINISHED
+
+
+def test_a_pip_that_never_ends_is_killed_at_the_deadline(world, here, monkeypatch):
+    monkeypatch.setenv("GPUX_FAKE_PIP", "slow:60")
+    monkeypatch.setenv("GPUX_SETUP_LIMIT", "2")
+    Path("t.py").write_text("print('HELLO')")
+    assert cli.main(["t.py", "--pip", "timm", "--on", "kaggle"]) == 125
+    a = world.store.all()[0]
+    assert a.launch == st.SETUP_FAILED and "did not finish within 2 seconds" in a.detail
+
+
+def test_local_has_no_upload_limit(world, here, monkeypatch, capfd):
+    monkeypatch.setenv("GPUX_STATE_DIR", str(here / "never"))
+    Path("t.py").write_text(f"X = {'x' * 1_200_000!r}\nprint('BIG', len(X))")
+    assert cli.main(["t.py", "--local"]) == 0
+    assert "BIG 1200000" in capfd.readouterr().out

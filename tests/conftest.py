@@ -80,6 +80,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("GPUX_LAUNCH_WAIT", "3")
     monkeypatch.setenv("GPUX_LOCAL_EXTRA", "1")
     monkeypatch.setenv("GPUX_DROP_WAIT", "0.3")
+    monkeypatch.setenv("GPUX_FAKE_PIP", "ok")  # never run the real pip from a test
     monkeypatch.setitem(remote.FOLDERS, "kaggle", (str(fake / "kaggle" / "{id}" / "work"), str(fake / "kaggle" / "{id}")))
     monkeypatch.setitem(remote.FOLDERS, "colab", (str(fake / "colab" / "{id}"), str(fake / "colab" / "{id}" / "publish")))
     return World(tmp_path)

@@ -82,3 +82,12 @@ def test_a_missing_file_stops_everything_before_anything_is_sent(world, queue):
     with pytest.raises(SystemExit):
         queue({"a.py": OK.format(0.5)}, "missing.py")
     assert world.store.all() == [] and not world.calls()
+
+
+def test_a_script_too_large_for_kaggle_goes_to_colab_without_stopping_the_queue(world, queue, capfd):
+    big = f"X = {'x' * 1_100_000!r}\nprint('BIG', len(X))\n"
+    code, out, err = queue({"a.py": OK.format(0.5), "big.py": big, "c.py": OK.format(0.7)})
+    assert code == 0  # and no uncaught error cancelled the other jobs
+    attempts = {a.label: a for a in world.store.all()}
+    assert attempts["big.py"].service == "colab" and attempts["big.py"].launch == st.FINISHED
+    assert sum(a.launch == st.FINISHED for a in attempts.values()) == 3

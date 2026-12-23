@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
 from pathlib import Path
 
 from . import preflight
@@ -148,7 +147,8 @@ def overlap(attempts: list[Attempt]) -> float:
     )
 
 
-def race_table(results: list[tuple[str, Attempt | None]], kind: str = "race") -> str:
+def race_table(results: list[tuple[str, Attempt | None]], kind: str = "race",
+               plan: dict[str, tuple[str, int | None]] | None = None) -> str:
     """One row per job. Only a race marks the best value: in a queue the
     scripts differ, so a metric with the same name means different things."""
     finished = [a for _, a in results if a and a.launch == st.FINISHED]
@@ -183,7 +183,7 @@ def race_table(results: list[tuple[str, Attempt | None]], kind: str = "race") ->
     lines.insert(1, "  ".join("-" * w for w in widths))
     if any(" *" in c for r in rows for c in r):
         lines.append("* best")
-    summary = seed_summary(results, metrics)
+    summary = seed_summary(results, metrics, plan) if plan else []
     if summary:
         lines += ["", *summary]
     together = overlap(finished)
@@ -192,21 +192,22 @@ def race_table(results: list[tuple[str, Attempt | None]], kind: str = "race") ->
     return "\n".join(lines)
 
 
-SEED = re.compile(r" ?\bseed=\d+")
-
-
-def seed_summary(results: list[tuple[str, Attempt | None]], metrics: list[str]) -> list[str]:
+def seed_summary(results: list[tuple[str, Attempt | None]], metrics: list[str],
+                 plan: dict[str, tuple[str, int | None]]) -> list[str]:
     """Mean of each metric over the seeds of one setting.
 
-    Only seeds that succeeded count: a failing seed can print a metric just
-    before it dies. Each cell shows how many did, and only a setting whose
-    seeds all succeeded can be marked best.
+    `plan` says which jobs are seeds of which setting; labels are never
+    parsed. Only seeds that succeeded count: a failing seed can print a metric
+    just before it dies. Each cell shows how many did and the spread, and
+    only a setting whose seeds all succeeded can be marked best.
     """
-    if not metrics or not any(SEED.search(label) for label, _ in results):
+    if not metrics or not any(plan.get(label, ("", None))[1] is not None for label, _ in results):
         return []
     groups: dict[str, list[Attempt | None]] = {}
     for label, attempt in results:
-        groups.setdefault(SEED.sub("", label) or "all seeds", []).append(attempt)
+        group, seed = plan.get(label, ("", None))
+        if seed is not None:
+            groups.setdefault(group or "all seeds", []).append(attempt)
     rows = [["Mean over seeds", *metrics]]
     complete: dict[int, dict[str, float]] = {}
     for name, attempts in groups.items():
@@ -225,7 +226,8 @@ def seed_summary(results: list[tuple[str, Attempt | None]], metrics: list[str]) 
                     values.append(value)
             if values:
                 means[metric] = sum(values) / len(values)
-                cells.append(f"{means[metric]:.4g} ({len(values)}/{len(attempts)})")
+                spread = f"; {min(values):.4g} to {max(values):.4g}" if len(values) > 1 else ""
+                cells.append(f"{means[metric]:.4g} ({len(values)}/{len(attempts)}{spread})")
             else:
                 cells.append(f"- (0/{len(attempts)})")
         good = sum(a is not None and exit_code(a) == 0 for a in attempts)

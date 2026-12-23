@@ -42,6 +42,12 @@ LOCAL_EXTRA = 20 * 60  # how long this machine waits beyond the script's limit
 Say = Callable[[str], None]
 
 
+def kaggle_budget(time_limit: int, pip: list[str]) -> int:
+    """Seconds asked of Kaggle for a job: the script, packing, and pip if any.
+    The same number drives ordering, eligibility and the push itself."""
+    return time_limit + PROVIDER_EXTRA + (remote.SETUP_LIMIT if pip else 0)
+
+
 class ServiceProblem(Exception):
     """The service could not be used or understood. Says nothing about the job."""
 
@@ -339,8 +345,7 @@ class Kaggle(Backend):
                 "model_sources": [],
             }
             Path(folder, "kernel-metadata.json").write_text(json.dumps(meta))
-            budget = attempt.time_limit + PROVIDER_EXTRA + (remote.SETUP_LIMIT if attempt.pip else 0)
-            args = ["kernels", "push", "-p", folder, "-t", str(budget)]
+            args = ["kernels", "push", "-p", folder, "-t", str(kaggle_budget(attempt.time_limit, attempt.pip))]
             if attempt.need_gpu:
                 args += ["--accelerator", "NvidiaTeslaT4"]
             reply = self.tool.run(*args, timeout=seconds_setting("GPUX_PUSH_WAIT", 180))

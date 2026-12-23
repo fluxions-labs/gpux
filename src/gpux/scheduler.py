@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import io
 import json
 import os
 import select
 import sys
 import threading
 import time
+import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -16,7 +19,7 @@ from pathlib import Path
 
 from . import remote, report
 from . import store as st
-from .backends import BACKENDS, PROVIDER_EXTRA, Backend, Colab, Kaggle, ServiceProblem, seconds_setting
+from .backends import BACKENDS, Backend, Colab, Kaggle, ServiceProblem, kaggle_budget, seconds_setting
 from .store import Attempt, Store
 
 
@@ -34,7 +37,10 @@ class Job:
     time_limit: int = 1800
     queue_limit: int = 1200
     label: str = ""
-    inputs: dict[str, bytes] = field(default_factory=dict)  # files from the run being continued
+    group: str = ""  # for --seeds: the setting this job is one seed of
+    seed: int | None = None
+    inputs: str = ""  # files from the run being continued: a zip, base64 (see pack_outputs)
+    inputs_note: str = ""  # those files in words, for messages
     resumed_from: str = ""
     pip: list[str] = field(default_factory=list)
 
@@ -65,6 +71,7 @@ def make_attempt(backend: Backend, job: Job, run_id: str, run_dir: Path) -> tupl
         need_gpu=job.need_gpu,
         inputs=job.inputs,
         pip=job.pip,
+        setup_limit=seconds_setting("GPUX_SETUP_LIMIT", remote.SETUP_LIMIT),
     )
     attempt = Attempt(
         attempt_id=attempt_id,
@@ -75,6 +82,8 @@ def make_attempt(backend: Backend, job: Job, run_id: str, run_dir: Path) -> tupl
         source_hash=remote.source_hash(payload),
         run_dir=str(run_dir),
         label=job.label,
+        group=job.group,
+        seed=job.seed,
         resumed_from=job.resumed_from,
         pip=job.pip,
         need_gpu=job.need_gpu,
@@ -100,8 +109,9 @@ def write_manifest(run_dir: Path, kind: str, services: list[str], jobs: list[Job
         "resumed_from": jobs[0].resumed_from,
         "jobs": [
             {
-                "label": j.label, "script": j.script, "source": j.source, "args": j.args, "env": j.env,
-                "need_gpu": j.need_gpu, "time_limit": j.time_limit, "queue_limit": j.queue_limit,
+                "label": j.label, "group": j.group, "seed": j.seed, "script": j.script, "source": j.source,
+                "args": j.args, "env": j.env, "need_gpu": j.need_gpu, "time_limit": j.time_limit,
+                "queue_limit": j.queue_limit,
             }
             for j in jobs
         ],
@@ -110,7 +120,7 @@ def write_manifest(run_dir: Path, kind: str, services: list[str], jobs: list[Job
 
 
 def hours_needed(job: Job) -> float:
-    return (job.time_limit + PROVIDER_EXTRA) / 3600
+    return kaggle_budget(job.time_limit, job.pip) / 3600
 
 
 def why_not(backend: Backend, job: Job, quota: dict | None = None) -> str:
@@ -119,6 +129,9 @@ def why_not(backend: Backend, job: Job, quota: dict | None = None) -> str:
     `quota` is a snapshot taken moments ago, for the first job only. Later
     jobs pass nothing, so the balance is read again after each one.
     """
+    size = payload_size(job, backend.name)
+    if size > remote.PAYLOAD_LIMIT[backend.name]:
+        return remote.too_large(backend.name, size)
     try:
         backend.account()
         if backend.name == "kaggle" and job.need_gpu:
@@ -483,7 +496,8 @@ def race(store: Store, jobs: list[Job], services: list[str], kind: str = "race")
     with store.lock_run(run_id):
         interrupted = supervise(contest.run, cancel)
     results = [(job.label, contest.attempts.get(job.label)) for job in jobs]
-    table = report.race_table(results, kind)
+    plan = {job.label: (job.group, job.seed) for job in jobs}
+    table = report.race_table(results, kind, plan)
     (run_dir / f"{kind}.txt").write_text(table + "\n")
     print(table)
     if any(a and a.unfinished for _, a in results):
@@ -497,45 +511,73 @@ class CannotResume(Exception):
     pass
 
 
-def gather_inputs(folder: Path) -> tuple[dict[str, bytes], int]:
-    """Regular files under `folder`, read into memory, and their total size.
+# Base64 adds a third, so a zip this large fills the largest script any
+# service takes. Packing stops here: the files cannot be sent anywhere.
+MAX_ZIP = max(remote.PAYLOAD_LIMIT.values()) * 3 // 4
+
+
+def pack_outputs(folder: Path) -> tuple[str, str, bool]:
+    """Zip the regular files under `folder`, streaming from disk, and encode
+    once. Returns (packed, note, too_big). Packing stops as soon as the zip
+    passes MAX_ZIP, so memory stays bounded whatever the files add up to.
     Symlinks and anything resolving outside the folder are left out."""
     root = folder.resolve()
-    found: dict[str, bytes] = {}
+    files = []
     for parent, _, names in os.walk(folder):
         for name in names:
             path = Path(parent) / name
-            if path.is_symlink() or not path.is_file():
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
                 continue
-            if not path.resolve().is_relative_to(root):
-                continue
-            found[str(path.relative_to(folder))] = path.read_bytes()
-    return found, sum(len(v) for v in found.values())
+            files.append((path.stat().st_size, str(path.relative_to(folder)), path))
+    raw = sum(size for size, _, _ in files)
+    largest = ", ".join(f"{name} ({size / 1e6:.1f} MB)" for size, name, _ in sorted(files, reverse=True)[:3])
+    note = f"{len(files)} file{'s' * (len(files) != 1)}, {raw / 1e6:.1f} MB" + (f"; largest: {largest}" if files else "")
+    buffer = io.BytesIO()
+    too_big = False
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
+        for _, name, path in sorted(files, key=lambda f: f[1]):
+            z.write(path, name)  # reads the file in chunks
+            if buffer.tell() > MAX_ZIP:
+                too_big = True
+                break
+    if too_big:
+        return "", note, True
+    return base64.b64encode(buffer.getvalue()).decode(), note, False
 
 
-def checkpoint_of(store: Store, run_id: str, label: str) -> tuple[dict[str, bytes], str]:
-    """The files a job left behind, or the reason it cannot be continued."""
+def checkpoint_of(store: Store, run_id: str, label: str, incomplete: bool) -> tuple[str, str, str]:
+    """(packed files, note, problem) for a job of an earlier run. A problem
+    means the job cannot be continued, and says why."""
     attempts = [a for a in store.all(run_id) if a.label == label]
     if not attempts:
-        return {}, "never ran"
+        return "", "", "never ran"
     a = attempts[-1]
     store.recover(a)
     if a.unfinished:
-        return {}, f"unfinished ({report.describe(a)}). Finish or clean it first: gpux check {run_id}"
+        return "", "", f"unfinished ({report.describe(a)}). Finish or clean it first: gpux check {run_id}"
     if a.launch != st.FINISHED:
-        return {}, report.describe(a)
+        return "", "", report.describe(a)
     r = a.result
     if r.get("download_failed"):
-        return {}, "its files were never downloaded"
+        return "", "", "its files were never downloaded"
     if r["exit_code"] not in (0, remote.TIME_LIMIT_CODE):
-        return {}, f"exited with code {r['exit_code']}; fix the script and run it again"
+        return "", "", f"exited with code {r['exit_code']}; fix the script and run it again"
+    if r.get("skipped") and not incomplete:
+        # Continuing without them would quietly start over from scratch.
+        names = ", ".join(r["skipped"][:5])
+        return "", "", (f"not all of its files came back; packing skipped {names}. Continuing without them "
+                        f"would start from scratch. Use --incomplete if that is what you want")
     if not r["files"]:
-        return {}, ""
+        return "", "no files", ""
     folder = Path(a.run_dir) / a.service / a.attempt_id / "outputs"
     if not folder.is_dir():
-        return {}, f"its files are not in {folder}"
-    inputs, _ = gather_inputs(folder)
-    return inputs, ""
+        return "", "", f"its files are not in {folder}"
+    packed, note, too_big = pack_outputs(folder)
+    if too_big:
+        limits = " or ".join(f"{s.capitalize()}'s {remote.PAYLOAD_LIMIT[s] / 1e6:.1f} MB" for s in remote.PAYLOAD_LIMIT)
+        return "", note, (f"its saved files ({note}) are more than any service takes inside a script, "
+                          f"{limits}. Save smaller checkpoints, or delete some of them from {folder}")
+    return packed, note, ""
 
 
 def payload_size(job: Job, service: str) -> int:
@@ -554,26 +596,23 @@ def fit_services(jobs: list[Job], services: list[str]) -> tuple[list[str], list[
     for job in jobs:
         sizes = {s: payload_size(job, s) for s in services}
         ok = [s for s in services if sizes[s] <= remote.PAYLOAD_LIMIT[s]]
-        raw = sum(len(v) for v in job.inputs.values())
         name = job.label or "the job"
         if not ok:
             limits = " or ".join(f"{s.capitalize()}'s {remote.PAYLOAD_LIMIT[s] / 1e6:.1f} MB" for s in services)
-            largest = sorted(job.inputs, key=lambda k: -len(job.inputs[k]))[:3]
-            files = ", ".join(f"{k} ({len(job.inputs[k]) / 1e6:.1f} MB)" for k in largest)
-            problems.append(f"{name}: its saved files are {raw / 1e6:.1f} MB, and with the script that is "
-                            f"{max(sizes.values()) / 1e6:.1f} MB, more than {limits}. Largest: {files}. "
+            problems.append(f"{name}: with its saved files ({job.inputs_note}) the script is "
+                            f"{max(sizes.values()) / 1e6:.1f} MB, more than {limits}. "
                             f"Save smaller checkpoints, or delete some of them from runs/")
             continue
         for s in services:
             if s not in ok and s in fitting:
                 fitting.remove(s)
-                notes.append(f"{name} saved {raw / 1e6:.1f} MB, more than {s.capitalize()}'s "
+                notes.append(f"{name} saved {job.inputs_note.split(';')[0]}, more than {s.capitalize()}'s "
                              f"{remote.PAYLOAD_LIMIT[s] / 1e6:.1f} MB scripts allow, so not using {s.capitalize()}")
     return fitting, notes, problems
 
 
 def plan_resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None,
-                pip: list[str] | None = None):
+                pip: list[str] | None = None, incomplete: bool = False):
     """Everything needed to run the jobs again, checked before any service is
     contacted. Raises CannotResume with the full list of reasons."""
     run_dir = Path.cwd() / "runs" / run_id
@@ -585,14 +624,15 @@ def plan_resume(store: Store, run_id: str, services: list[str] | None, time_limi
     data = json.loads(manifest.read_text(encoding="utf-8"))
     jobs, problems = [], []
     for j in data["jobs"]:
-        inputs, problem = checkpoint_of(store, run_id, j["label"])
+        inputs, note, problem = checkpoint_of(store, run_id, j["label"], incomplete)
         if problem:
             problems.append(f"{j['label'] or 'the job'}: {problem}")
             continue
         jobs.append(Job(
             script=j["script"], source=j["source"], args=j["args"], env=j["env"], need_gpu=j["need_gpu"],
             time_limit=time_limit or j["time_limit"], queue_limit=j["queue_limit"], label=j["label"],
-            inputs=inputs, resumed_from=run_id, pip=list(dict.fromkeys([*data.get("pip", []), *(pip or [])])),
+            group=j.get("group", ""), seed=j.get("seed"), inputs=inputs, inputs_note=note, resumed_from=run_id,
+            pip=list(dict.fromkeys([*data.get("pip", []), *(pip or [])])),
         ))
     if problems:
         raise CannotResume("cannot continue run " + run_id + ":\n  " + "\n  ".join(problems))
@@ -603,20 +643,21 @@ def plan_resume(store: Store, run_id: str, services: list[str] | None, time_limi
 
 
 def resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None,
-           pip: list[str] | None = None) -> int:
+           pip: list[str] | None = None, incomplete: bool = False) -> int:
     """Run the same jobs again, each starting with the files it saved."""
     try:
         with store.lock_run(run_id) as free:
             if not free:
                 raise CannotResume(f"another gpux is working on run {run_id}")
-            kind, services, jobs, notes = plan_resume(store, run_id, services, time_limit, pip)
+            kind, services, jobs, notes = plan_resume(store, run_id, services, time_limit, pip, incomplete)
     except CannotResume as e:
         say(str(e))
         return 1
     for note in notes:
         say(note)
-    carried = sum(len(j.inputs) for j in jobs)
-    say(f"continuing run {run_id} with {carried} saved file{'s' * (carried != 1)}")
+    carried = "; ".join(f"{j.label}: {j.inputs_note.split(';')[0]}" if j.label else j.inputs_note.split(";")[0]
+                        for j in jobs)
+    say(f"continuing run {run_id} with its saved files ({carried})")
     if kind == "run":
         return run(store, jobs[0], services)
     return race(store, jobs, services, kind)

@@ -103,6 +103,15 @@ Records live in `~/.local/state/gpux/`. Results live in `runs/`, in the folder w
 
 `gpux race` returns 0 if every job succeeded, otherwise 1.
 
+## What changed in v2
+
+- `gpux a.py b.py c.py` runs several scripts as a queue over both services.
+- `gpux race ... --seeds N` repeats every job over seeds and shows the mean of the seeds that succeeded.
+- Every run opens with how much Kaggle time is left. When a job would leave Kaggle under 3 hours and Colab is available, Colab goes first.
+- `gpux resume <run-id>` continues a finished run from the files it saved, up to 10 MB per job.
+- `--pip` installs packages before the script starts, with its own time. A missing module is named in the report card.
+- `--local` checks a script on your own computer first.
+
 ## Development
 
 ```

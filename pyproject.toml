@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpux"
-version = "0.1.0"
+version = "0.2.0"
 description = "Run Python scripts on your own Colab and Kaggle GPUs from the terminal"
 readme = "README.md"
 requires-python = ">=3.10"

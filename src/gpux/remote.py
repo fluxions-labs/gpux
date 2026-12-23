@@ -1,0 +1,323 @@
+"""Builds the single Python file that gpux sends to Colab or Kaggle.
+
+The file carries the user's script inside it. On the remote machine it starts
+the script as a normal `python` subprocess, enforces the time limit, watches
+the GPU, packs up the files, and reports what happened.
+
+Its report is authoritative. The wrapper itself always exits 0, because Kaggle
+only publishes files reliably from a notebook that completed.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from typing import Any
+
+STARTED = "GPUX_STARTED"
+NOT_STARTED = "GPUX_NOT_STARTED"
+RESULT = "GPUX_RESULT"
+
+TIME_LIMIT_CODE = 124
+
+# Where the wrapper works, and where it leaves outputs.zip and result.json.
+FOLDERS = {
+    "colab": ("/content/gpux/{id}", "/content/gpux/{id}/publish"),
+    "kaggle": ("/tmp/gpux/{id}", "/kaggle/working"),
+}
+
+
+def build(
+    *,
+    attempt_id: str,
+    service: str,
+    script_name: str,
+    source: str,
+    args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+    time_limit: int = 1800,
+    need_gpu: bool = True,
+    folders: tuple[str, str] | None = None,
+    kill_grace: float = 10,
+    package_limit: float = 300,
+    max_output_bytes: int = 2 * 1024**3,
+) -> str:
+    work, publish = folders or FOLDERS[service]
+    config = {
+        "attempt": attempt_id,
+        "script_name": script_name,
+        "source": source,
+        "args": args or [],
+        "env": env or {},
+        "time_limit": time_limit,
+        "need_gpu": need_gpu,
+        "work": work.format(id=attempt_id),
+        "publish": publish.format(id=attempt_id),
+        "kill_grace": kill_grace,
+        "package_limit": package_limit,
+        "max_output_bytes": max_output_bytes,
+    }
+    encoded = base64.b64encode(json.dumps(config).encode()).decode()
+    return (
+        f"# Created by gpux. Attempt: {attempt_id}\n"
+        f'GPUX_CONFIG = "{encoded}"\n' + WRAPPER
+    )
+
+
+def source_hash(text: str) -> str:
+    """Hash that ignores line endings and trailing blank space."""
+    text = text.replace("\r\n", "\n").rstrip()
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def find_marker(text: str, marker: str, attempt_id: str) -> dict[str, Any] | None:
+    """Find a wrapper message for this attempt, ignoring lookalikes."""
+    for line in reversed(text.splitlines()):
+        start = line.find(marker + " {")
+        if start < 0:
+            continue
+        try:
+            data, _ = json.JSONDecoder().raw_decode(line[start + len(marker) + 1 :])
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get("attempt") == attempt_id:
+            return data
+    return None
+
+
+WRAPPER = r'''
+def gpux_main(config):
+    import codecs, json, os, re, select, shutil, signal, subprocess
+    import sys, threading, time, zipfile
+
+    attempt = config["attempt"]
+    work, publish = config["work"], config["publish"]
+    out_dir = os.path.join(work, "out")
+
+    def emit(marker, data):
+        data = dict(data, attempt=attempt)
+        print("\n" + marker + " " + json.dumps(data), flush=True)
+
+    def write_json(name, data):
+        path = os.path.join(publish, name)
+        with open(path + ".tmp", "w") as f:
+            json.dump(dict(data, attempt=attempt), f)
+        os.replace(path + ".tmp", path)
+
+    def query_gpus():
+        fields = "index,name,utilization.gpu,memory.used,memory.total"
+        try:
+            text = subprocess.run(
+                ["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=20, check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        rows = []
+        for line in text.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            try:
+                rows.append((parts[0], parts[1], float(parts[2]), float(parts[3]), float(parts[4])))
+            except (IndexError, ValueError):
+                pass
+        return rows
+
+    os.makedirs(work, exist_ok=True)
+    os.makedirs(publish, exist_ok=True)
+
+    # Creating this file fails if it exists, so one attempt starts at most once.
+    try:
+        os.close(os.open(os.path.join(work, "claimed"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        print("gpux: this attempt already ran here, not starting it again", flush=True)
+        return
+
+    if config["need_gpu"] and not query_gpus():
+        report = {"status": "not_started", "reason": "no_gpu"}
+        write_json("result.json", report)
+        emit("GPUX_NOT_STARTED", report)
+        return
+
+    os.makedirs(out_dir, exist_ok=True)
+    script_dir = os.path.join(work, "script")
+    os.makedirs(script_dir, exist_ok=True)
+    script = os.path.join(script_dir, config["script_name"])
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(config["source"])
+
+    env = dict(os.environ, PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
+    env.update(config["env"])
+    env["GPUX_OUTPUT_DIR"] = out_dir
+
+    # ---- watch the GPU in the background ----
+    stats, done = {}, threading.Event()
+
+    def watch():
+        while True:
+            for index, name, util, used, total in query_gpus():
+                s = stats.setdefault(index, {"name": name, "n": 0, "sum": 0, "max": 0, "peak": 0, "total": total})
+                s["n"] += 1
+                s["sum"] += util
+                s["max"] = max(s["max"], util)
+                s["peak"] = max(s["peak"], used)
+            if done.wait(2):
+                return
+
+    # ---- pass output through, noting metrics on the way ----
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    metrics, seen = {}, {"tail": "", "oom": False}
+
+    def forward(data, final=False):
+        text = decoder.decode(data, final)
+        if text:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        lines = (seen["tail"] + text).split("\n")
+        seen["tail"] = "" if final else lines.pop()[-10000:]
+        for line in lines:
+            found = re.match(r"GPUX_METRIC\s+([\w.-]+)=(\S+)\s*$", line)
+            if found:
+                metrics[found.group(1)] = found.group(2)
+            if "out of memory" in line.lower():
+                seen["oom"] = True
+
+    # ---- run the script ----
+    started_at = time.time()
+    write_json("started.json", {"started_at": started_at})
+    emit("GPUX_STARTED", {"started_at": started_at})
+    watcher = threading.Thread(target=watch, daemon=True)
+    if config["need_gpu"]:
+        watcher.start()
+
+    begin = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, "-u", script] + config["args"],
+        cwd=out_dir, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    pipe = proc.stdout.fileno()
+    os.set_blocking(pipe, False)
+
+    def pump(wait):
+        """Forward one chunk. False once every writer has closed the pipe."""
+        ready, _, _ = select.select([pipe], [], [], wait)
+        if ready:
+            data = os.read(pipe, 65536)
+            if not data:
+                return False
+            forward(data)
+        return True
+
+    def signal_group(sig):
+        try:
+            os.killpg(proc.pid, sig)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    pipe_open, timed_out, seconds = True, False, None
+    try:
+        while proc.poll() is None:
+            if time.monotonic() - begin >= config["time_limit"]:
+                timed_out = True
+                break
+            if pipe_open:
+                pipe_open = pump(0.2)
+            else:
+                time.sleep(0.2)
+        seconds = time.monotonic() - begin
+    finally:
+        # Runs after a normal exit too: workers must not outlive the script.
+        if signal_group(signal.SIGTERM):
+            stop_by = time.monotonic() + config["kill_grace"]
+            while time.monotonic() < stop_by:
+                proc.poll()
+                if not signal_group(0):
+                    break
+                if pipe_open:
+                    pipe_open = pump(0.1)
+                else:
+                    time.sleep(0.1)
+            else:
+                signal_group(signal.SIGKILL)
+        proc.wait()
+        done.set()
+
+    drain_by = time.monotonic() + 5
+    while pipe_open and time.monotonic() < drain_by:
+        ready, _, _ = select.select([pipe], [], [], 0.2)
+        if not ready:
+            break
+        pipe_open = pump(0)
+    forward(b"", final=True)
+    proc.stdout.close()
+    if config["need_gpu"]:
+        watcher.join(5)
+
+    code = proc.returncode
+    if timed_out:
+        code = 124
+    elif code < 0:
+        code = 128 - code
+
+    # ---- pack the files, smallest first so checkpoints beat datasets ----
+    skipped, packed = [], 0
+    pack_by = time.monotonic() + config["package_limit"]
+    files = []
+    for folder, _, names in os.walk(out_dir):
+        for name in names:
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                files.append((os.path.getsize(path), path))
+    archive = os.path.join(publish, "outputs.zip")
+    count = 0
+    try:
+        with zipfile.ZipFile(archive + ".tmp", "w", zipfile.ZIP_STORED, strict_timestamps=False) as z:
+            for size, path in sorted(files):
+                name = os.path.relpath(path, out_dir)
+                if packed + size > config["max_output_bytes"] or time.monotonic() > pack_by:
+                    skipped.append(name)
+                    continue
+                try:
+                    z.write(path, name)
+                except OSError:
+                    skipped.append(name)
+                    continue
+                packed += size
+                count += 1
+        os.replace(archive + ".tmp", archive)
+    except OSError as e:
+        skipped.append("outputs.zip: %s" % e)
+
+    result = {
+        "status": "finished",
+        "exit_code": code,
+        "timed_out": timed_out,
+        "started_at": started_at,
+        "seconds": round(seconds, 2),
+        "oom": seen["oom"],
+        "metrics": metrics,
+        "gpus": [
+            {
+                "name": s["name"],
+                "avg_util": round(s["sum"] / s["n"], 1),
+                "max_util": s["max"],
+                "peak_mb": s["peak"],
+                "total_mb": s["total"],
+            }
+            for _, s in sorted(dict(stats).items())
+        ],
+        "files": count,
+        "skipped": skipped[:20],
+        "complete": not skipped,
+    }
+    write_json("result.json", result)
+    emit("GPUX_RESULT", result)
+    shutil.rmtree(script_dir, ignore_errors=True)
+
+
+import base64 as _b64, json as _json
+gpux_main(_json.loads(_b64.b64decode(GPUX_CONFIG)))
+'''

@@ -129,7 +129,9 @@ def overlap(attempts: list[Attempt]) -> float:
     )
 
 
-def race_table(results: list[tuple[str, Attempt | None]]) -> str:
+def race_table(results: list[tuple[str, Attempt | None]], kind: str = "race") -> str:
+    """One row per job. Only a race marks the best value: in a queue the
+    scripts differ, so a metric with the same name means different things."""
     finished = [a for _, a in results if a and a.launch == st.FINISHED]
     metrics = list(dict.fromkeys(m for a in finished for m in a.result["metrics"]))
     rows = [["Job", "Ran on", "Time", *metrics, "Result"]]
@@ -142,6 +144,8 @@ def race_table(results: list[tuple[str, Attempt | None]]) -> str:
         else:
             rows.append([label, a.service.capitalize(), "-", *("-" for _ in metrics), describe(a)])
     for column, name in enumerate(metrics, start=3):
+        if kind != "race":
+            break
         values = {}
         for i, row in enumerate(rows[1:], start=1):
             if exit_code(results[i - 1][1]) != 0:

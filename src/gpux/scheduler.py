@@ -345,7 +345,8 @@ class Race:
             raise self.failure
 
 
-def race(store: Store, jobs: list[Job], services: list[str]) -> int:
+def race(store: Store, jobs: list[Job], services: list[str], kind: str = "race") -> int:
+    """`kind` is "race" for one script with several values, "queue" for unrelated scripts."""
     run_id = new_run_id()
     run_dir = Path.cwd() / "runs" / run_id
     cancel = threading.Event()
@@ -353,9 +354,9 @@ def race(store: Store, jobs: list[Job], services: list[str]) -> int:
     with store.lock_run(run_id):
         interrupted = supervise(contest.run, cancel)
     results = [(job.label, contest.attempts.get(job.label)) for job in jobs]
-    table = report.race_table(results)
+    table = report.race_table(results, kind)
     if run_dir.exists():
-        (run_dir / "race.txt").write_text(table + "\n")
+        (run_dir / f"{kind}.txt").write_text(table + "\n")
     print(table)
     if any(a and a.unfinished for _, a in results):
         say(f"some jobs are unsettled. Look again: gpux check {run_id}")

@@ -54,8 +54,12 @@ def sweep(text: str) -> tuple[str, list[str]]:
     return name, parts
 
 
-def add_job_options(p: argparse.ArgumentParser) -> None:
-    p.add_argument("script", help="a Python file on this computer")
+def add_job_options(p: argparse.ArgumentParser, many: bool = False) -> None:
+    if many:
+        p.add_argument("scripts", nargs="+", metavar="script",
+                       help="Python files on this computer. Several run as a queue, shared between both services")
+    else:
+        p.add_argument("script", help="a Python file on this computer")
     p.add_argument("--on", choices=["auto", "kaggle", "colab"], default="auto",
                    help="where to run (default: auto, which tries Kaggle's free hours first)")
     p.add_argument("--cpu", action="store_true", help="do not ask for a GPU")
@@ -78,12 +82,14 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("setup", help="check sign-ins and fix what is missing")
     commands.add_parser("quota", help="show how much GPU time is left")
     p = commands.add_parser(
-        "run", help="run a script on a GPU",
-        usage="gpux run [options] script.py [-- script arguments]",
-        description="Files the script writes to its current folder come back to runs/.",
-        epilog=EXIT_CODES, formatter_class=argparse.RawDescriptionHelpFormatter,
+        "run", help="run a script on a GPU, or several scripts as a queue",
+        usage="gpux run [options] script.py [more.py ...] [-- script arguments]",
+        description="Files the script writes to its current folder come back to runs/.\n"
+                    "Several scripts form a queue: both services take the next one as they free up.",
+        epilog=EXIT_CODES + "with several scripts: 0 if every one succeeded, otherwise 1\n",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    add_job_options(p)
+    add_job_options(p, many=True)
     p = commands.add_parser(
         "race", help="try several values of one setting, on both services at once",
         usage="gpux race [options] script.py lr=0.1,0.01 [-- script arguments]",
@@ -122,13 +128,21 @@ def load_script(parser: argparse.ArgumentParser, path: str) -> str:
     return source
 
 
-def make_job(parser: argparse.ArgumentParser, args: argparse.Namespace, extra: list[str]) -> scheduler.Job:
-    if args.env:
-        scheduler.say("--env values are saved by Kaggle and in Colab's local history, so never put secrets there")
+def make_job(parser: argparse.ArgumentParser, args: argparse.Namespace, extra: list[str], script: str) -> scheduler.Job:
     return scheduler.Job(
-        script=args.script, source=load_script(parser, args.script), args=extra, env=dict(args.env),
+        script=script, source=load_script(parser, script), args=extra, env=dict(args.env),
         need_gpu=not args.cpu, time_limit=args.time_limit, queue_limit=args.queue_limit,
     )
+
+
+def queue_labels(scripts: list[str]) -> list[str]:
+    """File names, with a #2, #3 suffix when the same name appears twice."""
+    labels, seen = [], {}
+    for script in scripts:
+        name = Path(script).name
+        seen[name] = seen.get(name, 0) + 1
+        labels.append(name if seen[name] == 1 else f"{name}#{seen[name]}")
+    return labels
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -160,15 +174,22 @@ def main(argv: list[str] | None = None) -> int:
             if args.forget:
                 return scheduler.forget(store, args.run_id)
             return scheduler.clean(store, args.run_id, args.yes)
-        job = make_job(parser, args, extra)
+        if args.env:
+            scheduler.say("--env values are saved by Kaggle and in Colab's local history, so never put secrets there")
         services = ["kaggle", "colab"] if args.on == "auto" else [args.on]
         if args.command == "race":
+            job = make_job(parser, args, extra, args.script)
             name, values = args.sweep or args.vary
             jobs = [
                 dataclasses.replace(job, args=[*job.args, f"--{name}", v], label=f"{name}={v}") for v in values
             ]
             return scheduler.race(store, jobs, services)
-        return scheduler.run(store, job, services)
+        jobs = [make_job(parser, args, extra, script) for script in args.scripts]
+        if len(jobs) == 1:
+            return scheduler.run(store, jobs[0], services)
+        for job, label in zip(jobs, queue_labels(args.scripts)):
+            job.label = label
+        return scheduler.race(store, jobs, services, kind="queue")
     except ServiceProblem as e:
         scheduler.say(str(e))
         return 1

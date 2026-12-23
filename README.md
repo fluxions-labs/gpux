@@ -5,6 +5,7 @@ Run a Python script on your own Colab and Kaggle GPUs from the terminal, and see
 ```
 gpux setup                         check sign-ins, fix what is missing
 gpux train.py                      run a script on a GPU
+gpux a.py b.py c.py                run several scripts, sharing both GPUs
 gpux race train.py lr=0.1,0.01     try several values on both services at once
 gpux check                         look again at unfinished runs
 gpux clean                         remove what gpux left on your accounts
@@ -32,7 +33,10 @@ gpux setup
 ```
 gpux examples/digits.py
 gpux race examples/digits.py lr=1,0.1,0.01,0.001
+gpux examples/digits.py other.py third.py
 ```
+
+Several scripts form a queue: each service takes the next one as soon as it is free, and a table at the end shows how each did. Arguments after `--` go to every script.
 
 Your script needs no changes. A few things help:
 

@@ -27,6 +27,9 @@ FOLDERS = {
     "kaggle": ("/tmp/gpux/{id}", "/kaggle/working"),
 }
 
+# Colab's CLI downloads each file whole, through memory.
+MAX_OUTPUT_BYTES = {"colab": 500 * 1024**2, "kaggle": 2 * 1024**3}
+
 
 def build(
     *,
@@ -41,7 +44,7 @@ def build(
     folders: tuple[str, str] | None = None,
     kill_grace: float = 10,
     package_limit: float = 300,
-    max_output_bytes: int = 2 * 1024**3,
+    max_output_bytes: int | None = None,
 ) -> str:
     work, publish = folders or FOLDERS[service]
     config = {
@@ -56,7 +59,7 @@ def build(
         "publish": publish.format(id=attempt_id),
         "kill_grace": kill_grace,
         "package_limit": package_limit,
-        "max_output_bytes": max_output_bytes,
+        "max_output_bytes": max_output_bytes or MAX_OUTPUT_BYTES[service],
     }
     encoded = base64.b64encode(json.dumps(config).encode()).decode()
     return (
@@ -95,9 +98,13 @@ def gpux_main(config):
     work, publish = config["work"], config["publish"]
     out_dir = os.path.join(work, "out")
 
+    seen = {"tail": "", "oom": False, "newline": True}
+
     def emit(marker, data):
         data = dict(data, attempt=attempt)
-        print("\n" + marker + " " + json.dumps(data), flush=True)
+        # A marker needs its own line, even after a progress bar.
+        gap = "" if seen["newline"] else "\n"
+        print(gap + marker + " " + json.dumps(data), flush=True)
 
     def write_json(name, data):
         path = os.path.join(publish, name)
@@ -166,13 +173,14 @@ def gpux_main(config):
 
     # ---- pass output through, noting metrics on the way ----
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    metrics, seen = {}, {"tail": "", "oom": False}
+    metrics = {}
 
     def forward(data, final=False):
         text = decoder.decode(data, final)
         if text:
             sys.stdout.write(text)
             sys.stdout.flush()
+            seen["newline"] = text.endswith("\n")
         lines = (seen["tail"] + text).split("\n")
         seen["tail"] = "" if final else lines.pop()[-10000:]
         for line in lines:

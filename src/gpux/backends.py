@@ -1,0 +1,828 @@
+"""The two services, driven through their official command-line tools.
+
+Both classes offer the same operations:
+
+    account()           who is signed in
+    run(attempt, ...)   submit, follow and collect one attempt
+    check(attempt)      look again at an unfinished attempt; never starts anything
+    verify(attempt)     prove that a remote resource belongs to this attempt
+    release(attempt)    remove it, only if verify() succeeds
+
+gpux never reads or stores credentials.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from . import remote
+from . import store as st
+from .store import Attempt, Store
+
+TESTED_VERSIONS = {"colab": "0.8.1", "kaggle": "2.2.6"}
+COLAB_SCOPES = ("colaboratory", "userinfo.email")
+
+LAUNCH_WAIT = 180  # seconds to hear GPUX_STARTED from Colab
+PROVIDER_EXTRA = 15 * 60  # Kaggle's own timeout, beyond the script's limit
+LOCAL_EXTRA = 20 * 60  # how long this machine waits beyond the script's limit
+
+Say = Callable[[str], None]
+
+
+class ServiceProblem(Exception):
+    """The service could not be used or understood. Says nothing about the job."""
+
+
+class NotInstalled(ServiceProblem):
+    pass
+
+
+@dataclass
+class Reply:
+    code: int | None  # None if the command timed out
+    out: str
+
+
+@dataclass
+class Proof:
+    ok: bool
+    reason: str
+    gone: bool = False  # the resource no longer exists
+
+
+def seconds_setting(name: str, default: float) -> float:
+    """Timings can be shortened through the environment by the tests."""
+    return float(os.environ.get(name, default))
+
+
+class Tool:
+    """Runs one provider's command-line program."""
+
+    def __init__(self, program: str):
+        self.program = program
+
+    def path(self) -> str:
+        found = shutil.which(self.program)
+        if not found:  # pipx's folder is often missing from PATH
+            local = Path.home() / ".local" / "bin" / self.program
+            found = str(local) if local.exists() and not os.environ.get("GPUX_STRICT_PATH") else None
+        if not found:
+            raise NotInstalled(f"the {self.program} command is not installed")
+        return found
+
+    def start(self, args: list[str], env: dict[str, str] | None = None) -> subprocess.Popen:
+        # Its own session: Ctrl-C reaches gpux only, so gpux can stop in order
+        # instead of having a submission cut off halfway.
+        return subprocess.Popen(
+            [self.path(), *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            env={**os.environ, **(env or {})},
+            start_new_session=True,
+        )
+
+    def run(self, *args: str, timeout: float = 120, env: dict[str, str] | None = None) -> Reply:
+        proc = self.start(list(args), env)
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+            return Reply(proc.returncode, out)
+        except subprocess.TimeoutExpired:
+            kill(proc)
+            out, _ = proc.communicate()
+            return Reply(None, out or "")
+        except BaseException:
+            kill(proc)
+            raise
+
+    def version(self) -> str:
+        args = ["version"] if self.program == "colab" else ["--version"]
+        found = re.search(r"\d+\.\d+\.\d+", self.run(*args, timeout=60).out)
+        return found.group(0) if found else "unknown"
+
+
+def kill(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+class LineReader:
+    """Reads a process's output in the background so waiting can have a limit."""
+
+    def __init__(self, proc: subprocess.Popen):
+        self.proc = proc
+        self.lines: queue.Queue[str | None] = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        try:
+            for line in self.proc.stdout:
+                self.lines.put(line.rstrip("\n"))
+        except ValueError:
+            pass
+        self.lines.put(None)
+
+    def next(self, timeout: float) -> str | None:
+        """One line. None at the end; raises queue.Empty if nothing arrived."""
+        return self.lines.get(timeout=timeout)
+
+
+def tail(text: str, lines: int = 3) -> str:
+    kept = [l.strip() for l in text.splitlines() if l.strip()]
+    return " / ".join(kept[-lines:])[:400]
+
+
+def read_result(folder: Path, attempt_id: str) -> dict | None:
+    """result.json if it is this attempt's, otherwise the marker in the log."""
+    try:
+        data = json.loads((folder / "result.json").read_text())
+        if data.get("attempt") == attempt_id:
+            return data
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        log = (folder / "log.txt").read_text(errors="replace")
+    except OSError:
+        return None
+    return remote.find_marker(log, remote.RESULT, attempt_id) or remote.find_marker(
+        log, remote.NOT_STARTED, attempt_id
+    )
+
+
+def unpack_outputs(folder: Path) -> None:
+    archive = folder / "outputs.zip"
+    if not archive.exists():
+        return
+    try:
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(folder / "outputs")
+        archive.unlink()
+    except (zipfile.BadZipFile, OSError):
+        pass  # keep the archive for the user to inspect
+
+
+class Backend:
+    name = ""
+    label = ""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self.tool = Tool(self.name)
+        self.poll = seconds_setting("GPUX_POLL", 10)
+        self.launch_wait = seconds_setting("GPUX_LAUNCH_WAIT", LAUNCH_WAIT)
+        self.local_extra = seconds_setting("GPUX_LOCAL_EXTRA", LOCAL_EXTRA)
+
+    def folder(self, attempt: Attempt) -> Path:
+        path = Path(attempt.run_dir) / attempt.service / attempt.attempt_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def apply_result(self, attempt: Attempt, result: dict) -> None:
+        if result.get("status") == "not_started":
+            reason = "the machine had no GPU" if result.get("reason") == "no_gpu" else "it was not started"
+            self.store.move(attempt, launch=st.NOT_STARTED, result=result, detail=reason)
+        else:
+            self.store.move(attempt, launch=st.FINISHED, result=result, detail="")
+
+    def same_account(self, attempt: Attempt) -> Proof:
+        try:
+            current = self.account()
+        except ServiceProblem as e:
+            return Proof(False, f"could not confirm the account ({e})")
+        if current.lower() != attempt.account.lower():
+            return Proof(False, "it was created by a different account from the one signed in")
+        return Proof(True, "same account")
+
+    # Provided by each service
+    def account(self) -> str: ...
+    def run(self, attempt: Attempt, payload: str, say: Say, log: Say) -> None: ...
+    def check(self, attempt: Attempt, say: Say) -> None: ...
+    def verify(self, attempt: Attempt) -> Proof: ...
+    def release(self, attempt: Attempt) -> Proof: ...
+
+
+# --------------------------------------------------------------------------- #
+# Kaggle
+# --------------------------------------------------------------------------- #
+
+PUSHED = re.compile(r"Kernel version (\d+) successfully pushed\.\s+.*?(https?://\S+)")
+STATUS = re.compile(r'has status "(?:KernelWorkerStatus\.)?(\w+)"')
+KAGGLE_REFUSED = re.compile(r"^(400|401|403|429) Client Error\b.*/SaveKernel\b", re.M)
+NOT_FOUND = re.compile(r"^404 Client Error\b", re.M)
+
+# Raised by the CLI before it sends anything. "Kernel push error:" is left out
+# on purpose: the CLI prints it for any error the server attached to its reply.
+KAGGLE_INVALID = re.compile(
+    r"^(Invalid folder:|Metadata file not found:|Title must be at least|"
+    r"A source file must be specified|Source file not found:|"
+    r"ID or slug must be specified|A valid language must be specified|"
+    r"A valid kernel type must be specified)",
+    re.M,
+)
+KAGGLE_DONE = {"COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED"}
+
+
+def classify_push(reply: Reply) -> tuple[str, dict]:
+    """Decide what a push reply proves. Anything unfamiliar is UNKNOWN."""
+    found = PUSHED.search(reply.out)
+    if found:
+        return st.ACCEPTED, {"version": int(found.group(1)), "url": found.group(2)}
+    if reply.code and (KAGGLE_REFUSED.search(reply.out) or KAGGLE_INVALID.search(reply.out)):
+        return st.REJECTED, {}
+    return st.UNKNOWN, {}
+
+
+class Kaggle(Backend):
+    name = "kaggle"
+    label = "Kaggle"
+
+    def account(self) -> str:
+        # `config view` answers from a cache; `quota` proves the sign-in works.
+        self.quota()
+        found = re.search(r"^- username: (\S+)", self.tool.run("config", "view").out, re.M)
+        if not found or found.group(1) == "None":
+            raise ServiceProblem("could not read the Kaggle username")
+        return found.group(1)
+
+    def quota(self) -> dict:
+        """Hours of GPU left this week, and in total."""
+        reply = self.tool.run("quota", "--format", "json")
+        try:
+            rows = json.loads(reply.out[reply.out.index("[") :])
+            gpu = next(r for r in rows if r["resource"] == "GPU")
+            return {
+                "remaining": float(gpu["remaining"].rstrip("h")),
+                "total": float(gpu["total"].rstrip("h")),
+                "refresh": gpu.get("refreshAt", ""),
+            }
+        except (ValueError, KeyError, StopIteration, TypeError):
+            raise ServiceProblem(f"not signed in to Kaggle, or no reply: {tail(reply.out)}")
+
+    # ---- submitting ----
+
+    def submit(self, attempt: Attempt, payload: str) -> None:
+        notebook = f"{attempt.account}/{attempt.name}"
+        self.store.move(attempt, submit=st.SUBMITTING, notebook=notebook)
+        with tempfile.TemporaryDirectory(prefix="gpux-") as folder:
+            Path(folder, "main.py").write_text(payload, encoding="utf-8")
+            meta = {
+                "id": notebook,
+                "title": attempt.name,
+                "code_file": "main.py",
+                "language": "python",
+                "kernel_type": "script",
+                "is_private": True,
+                "enable_gpu": attempt.need_gpu,
+                "enable_internet": True,
+                "dataset_sources": [],
+                "competition_sources": [],
+                "kernel_sources": [],
+                "model_sources": [],
+            }
+            Path(folder, "kernel-metadata.json").write_text(json.dumps(meta))
+            args = ["kernels", "push", "-p", folder, "-t", str(attempt.time_limit + PROVIDER_EXTRA)]
+            if attempt.need_gpu:
+                args += ["--accelerator", "NvidiaTeslaT4"]
+            reply = self.tool.run(*args, timeout=seconds_setting("GPUX_PUSH_WAIT", 180))
+
+        state, found = classify_push(reply)
+        if state == st.ACCEPTED:
+            match = re.search(r"/code/([^/\s]+/[^/\s]+)", found["url"])
+            if match and match.group(1).lower() != notebook.lower():
+                # Kaggle chose another name. Record what it confirmed.
+                found["notebook"] = match.group(1)
+            self.store.move(attempt, submit=st.ACCEPTED, launch=st.QUEUED, **found)
+            self._learn_id(attempt)
+            return
+        self.store.move(attempt, submit=state, detail=tail(reply.out) or "no reply from Kaggle")
+        if state == st.UNKNOWN:
+            self.reconcile(attempt)
+
+    def _pull(self, notebook: str, version: int) -> tuple[dict, str] | Reply:
+        """(metadata, source) of one version, or the CLI's reply on failure."""
+        with tempfile.TemporaryDirectory(prefix="gpux-") as folder:
+            reply = self.tool.run("kernels", "pull", f"{notebook}/{version}", "-m", "-p", folder)
+            try:
+                meta = json.loads(Path(folder, "kernel-metadata.json").read_text())
+                return meta, Path(folder, Path(meta["code_file"]).name).read_text(encoding="utf-8")
+            except (OSError, ValueError, KeyError):
+                return reply
+
+    def _is_ours(self, attempt: Attempt, meta: dict, source: str) -> Proof:
+        if meta.get("id", "").lower() != attempt.notebook.lower():
+            return Proof(False, "Kaggle returned a different notebook")
+        if attempt.notebook_id is not None and meta.get("id_no") != attempt.notebook_id:
+            return Proof(False, "its notebook ID differs from the one gpux created")
+        if attempt.attempt_id not in source or remote.source_hash(source) != attempt.source_hash:
+            return Proof(False, "its source is not what gpux submitted")
+        return Proof(True, "ID and source match")
+
+    def _learn_id(self, attempt: Attempt) -> None:
+        pulled = self._pull(attempt.notebook, attempt.version)
+        if isinstance(pulled, tuple) and self._is_ours(attempt, *pulled).ok:
+            self.store.move(attempt, notebook_id=pulled[0].get("id_no"))
+
+    def version_absent(self, notebook: str, version: int) -> bool:
+        """True only if both lookups say 404. Quick Save versions do show up."""
+        status = self.tool.run("kernels", "status", f"{notebook}/{version}")
+        if not NOT_FOUND.search(status.out):
+            return False
+        pulled = self._pull(notebook, version)
+        return isinstance(pulled, Reply) and bool(NOT_FOUND.search(pulled.out))
+
+    def reconcile(self, attempt: Attempt) -> bool:
+        """After an unclear reply, accept only on evidence of exactly version 1.
+
+        The name is random, so a notebook there with our source is ours. "Not
+        found" proves nothing: the push may still be on its way.
+        """
+        if self.status(attempt.notebook, 1) is None:
+            return False
+        pulled = self._pull(attempt.notebook, 1)
+        if not isinstance(pulled, tuple) or not self._is_ours(attempt, *pulled).ok:
+            return False
+        if not self.version_absent(attempt.notebook, 2):
+            return False
+        self.store.move(
+            attempt,
+            submit=st.ACCEPTED,
+            launch=st.QUEUED,
+            version=1,
+            notebook_id=pulled[0].get("id_no"),
+            url=f"https://www.kaggle.com/code/{attempt.notebook}",
+            detail="",
+        )
+        return True
+
+    # ---- following ----
+
+    def status(self, notebook: str, version: int) -> str | None:
+        found = STATUS.search(self.tool.run("kernels", "status", f"{notebook}/{version}").out)
+        return found.group(1) if found else None
+
+    def run(self, attempt: Attempt, payload: str, say: Say, log: Say) -> None:
+        self.submit(attempt, payload)
+        if attempt.submit != st.ACCEPTED:
+            return
+        say(f"queued on Kaggle: {attempt.url}")
+        target = f"{attempt.notebook}/{attempt.version}"
+        queue_until = time.monotonic() + attempt.queue_limit
+        finish_by = None
+        feed: KaggleFeed | None = None
+        try:
+            while True:
+                status = self.status(attempt.notebook, attempt.version)
+                now = time.monotonic()
+                if status in KAGGLE_DONE:
+                    if feed:
+                        self._show(feed, attempt, wait=min(5, self.poll))
+                    self.collect(attempt)
+                    # Whatever the live view missed is in the saved log.
+                    for line in script_lines(self.folder(attempt), attempt)[feed.shown if feed else 0 :]:
+                        log(line)
+                    return
+                if status and status not in ("QUEUED", "NEW_SCRIPT") and finish_by is None:
+                    say("Kaggle machine is running")
+                    finish_by = now + attempt.time_limit + self.local_extra
+                    feed = KaggleFeed(self.tool, target, attempt.attempt_id, log)
+                if finish_by is None and now > queue_until:
+                    self.store.move(attempt, detail="still queued on Kaggle when --queue-limit ran out")
+                    return
+                if finish_by is not None and now > finish_by:
+                    self.store.move(attempt, detail="Kaggle did not report a finish in time")
+                    return
+                if feed:
+                    self._show(feed, attempt, wait=self.poll)
+                else:
+                    time.sleep(self.poll)
+        finally:
+            if feed:
+                feed.close()
+
+    def _show(self, feed: "KaggleFeed", attempt: Attempt, wait: float) -> None:
+        feed.pump(wait)
+        if feed.started and attempt.launch == st.QUEUED:
+            self.store.move(attempt, launch=st.STARTED)
+
+    def collect(self, attempt: Attempt) -> None:
+        """Fetch files and the saved log of a version that has ended."""
+        folder = self.folder(attempt)
+        target = f"{attempt.notebook}/{attempt.version}"
+        for tries in range(3):
+            reply = self.tool.run("kernels", "output", target, "-p", str(folder), "-o", timeout=1800)
+            if reply.code == 0:
+                break
+            time.sleep(self.poll * tries)
+        saved = folder / f"{attempt.notebook.split('/')[1]}.log"
+        if saved.exists():
+            (folder / "log.txt").write_text(plain_log(saved.read_text(errors="replace")))
+            saved.unlink()
+        result = read_result(folder, attempt.attempt_id)
+        unpack_outputs(folder)
+        if result:
+            self.apply_result(attempt, result)
+        elif reply.code == 0:
+            self.store.move(attempt, launch=st.LOST, detail="the outcome could not be recovered")
+        else:
+            self.store.move(attempt, detail=f"finished, but its files could not be fetched: {tail(reply.out)}")
+
+    def check(self, attempt: Attempt, say: Say) -> None:
+        if attempt.submit == st.UNKNOWN and not self.reconcile(attempt):
+            say(f"cannot confirm whether Kaggle accepted {attempt.notebook}")
+            return
+        if attempt.submit != st.ACCEPTED or attempt.settled:
+            return
+        status = self.status(attempt.notebook, attempt.version)
+        if status in KAGGLE_DONE:
+            self.collect(attempt)
+        else:
+            self.store.move(attempt, detail=f"Kaggle says: {(status or 'no answer').lower()}")
+
+    # ---- cleaning up ----
+
+    def verify(self, attempt: Attempt) -> Proof:
+        account = self.same_account(attempt)
+        if not account.ok:
+            return account
+        if attempt.submit == st.UNKNOWN and not self.reconcile(attempt):
+            return Proof(False, "Kaggle never confirmed it, so gpux cannot prove it is yours to delete")
+        if attempt.submit != st.ACCEPTED:
+            return Proof(False, "Kaggle never accepted it")
+        pulled = self._pull(attempt.notebook, attempt.version)
+        if isinstance(pulled, Reply):
+            if NOT_FOUND.search(pulled.out):
+                return Proof(False, "it no longer exists", gone=True)
+            return Proof(False, f"Kaggle did not return it ({tail(pulled.out, 1)})")
+        ours = self._is_ours(attempt, *pulled)
+        if not ours.ok:
+            return ours
+        if attempt.notebook_id is None:
+            self.store.move(attempt, notebook_id=pulled[0].get("id_no"))
+        if attempt.version != 1:
+            return Proof(False, "it has versions that this attempt did not create")
+        if not self.version_absent(attempt.notebook, 2):
+            return Proof(False, "it may have newer versions, and deleting removes every version")
+        return Proof(True, "ID, source and only version match")
+
+    def release(self, attempt: Attempt) -> Proof:
+        proof = self.verify(attempt)
+        if proof.gone:
+            self.store.move(attempt, released=True, release_error="")
+            return proof
+        if not proof.ok:
+            self.store.move(attempt, release_error=proof.reason)
+            return proof
+        reply = self.tool.run("kernels", "delete", attempt.notebook, "-y")
+        if reply.code != 0:
+            self.store.move(attempt, release_error=tail(reply.out) or "no reply")
+            return Proof(False, f"Kaggle did not confirm the deletion ({attempt.release_error})")
+        self.store.move(attempt, released=True, release_error="")
+        return Proof(True, "deleted")
+
+
+class KaggleFeed:
+    """Live view of a running notebook's log.
+
+    Display only: the follower can exit while the job is still queued or
+    running, so its exit never says anything about the job. It is simply
+    restarted. Kaggle then replays from the top, so lines already read are
+    skipped.
+    """
+
+    def __init__(self, tool: Tool, target: str, attempt_id: str, log: Say):
+        self.tool, self.target, self.attempt_id, self.log = tool, target, attempt_id, log
+        self.read = 0  # lines received, for skipping after a restart
+        self.shown = 0  # lines of the script's own output
+        self.started = self.reported = False
+        self._open()
+
+    def _open(self) -> None:
+        self.reader = LineReader(self.tool.start(["kernels", "logs", "-f", self.target]))
+        self.position = 0
+
+    def pump(self, wait: float) -> None:
+        until = time.monotonic() + wait
+        while (left := until - time.monotonic()) > 0:
+            try:
+                line = self.reader.next(left)
+            except queue.Empty:
+                return
+            if line is None:
+                time.sleep(left)
+                self._open()
+                return
+            self.position += 1
+            if self.position > self.read:
+                self.read = self.position
+                self._take(line)
+
+    def _take(self, line: str) -> None:
+        if remote.find_marker(line, remote.STARTED, self.attempt_id):
+            self.started = True
+        elif remote.find_marker(line, remote.RESULT, self.attempt_id):
+            self.reported = True  # the rest is Kaggle converting the notebook
+        elif self.started and not self.reported:
+            self.log(line)
+            self.shown += 1
+
+    def close(self) -> None:
+        kill(self.reader.proc)
+
+
+def script_lines(folder: Path, attempt: Attempt) -> list[str]:
+    """The script's own output, cut out of the saved log."""
+    try:
+        lines = (folder / "log.txt").read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    start = end = None
+    for i, line in enumerate(lines):
+        if start is None and remote.find_marker(line, remote.STARTED, attempt.attempt_id):
+            start = i + 1
+        if remote.find_marker(line, remote.RESULT, attempt.attempt_id):
+            end = i
+    return lines[start:end] if start is not None else []
+
+
+def plain_log(text: str) -> str:
+    """Kaggle saves logs as JSON events. Keep the text up to gpux's report."""
+    try:
+        text = "".join(e.get("data", "") for e in json.loads(text))
+    except (ValueError, AttributeError, TypeError):
+        return text
+    kept = []
+    for line in text.splitlines(keepends=True):
+        kept.append(line)
+        if line.startswith(remote.RESULT + " "):
+            break
+    return "".join(kept)
+
+
+# --------------------------------------------------------------------------- #
+# Colab
+# --------------------------------------------------------------------------- #
+
+COLAB_REFUSED = re.compile(r"Allocation refused \(precondition failed\)|Backend rejected accelerator")
+SESSION_LINE = re.compile(r"^\[([^\]]*)\] (\S+) \| Hardware:", re.M)
+
+
+def classify_new(reply: Reply) -> str:
+    if reply.code == 0 and "Session READY" in reply.out:
+        return st.ACCEPTED
+    if reply.code and COLAB_REFUSED.search(reply.out):
+        return st.REJECTED
+    return st.UNKNOWN
+
+
+class Colab(Backend):
+    name = "colab"
+    label = "Colab"
+
+    def colab(self, *args: str, timeout: float = 120, env: dict[str, str] | None = None) -> Reply:
+        return self.tool.run("--config", str(self.store.colab_config), *args, timeout=timeout, env=env)
+
+    def whoami(self) -> tuple[str, list[str]]:
+        """(email, missing permissions)"""
+        reply = self.tool.run("whoami")
+        email = re.search(r"^Email:\s+(\S+@\S+)", reply.out, re.M)
+        scopes = re.findall(r"^\s+- (\S+)", reply.out, re.M)
+        if reply.code != 0 or not scopes:
+            raise ServiceProblem("not signed in to Colab")
+        granted = {s.rsplit("/", 1)[-1] for s in scopes}
+        return email.group(1) if email else "", [s for s in COLAB_SCOPES if s not in granted]
+
+    def account(self) -> str:
+        email, missing = self.whoami()
+        if missing or not email:
+            raise ServiceProblem(f"Colab sign-in is missing: {', '.join(missing) or 'email'}")
+        return email
+
+    def units(self) -> float:
+        reply = self.tool.run("usage")
+        found = re.search(r"Current balance: ([\d.,]+)", reply.out)
+        if not found:
+            raise ServiceProblem(f"could not read Colab usage: {tail(reply.out)}")
+        return float(found.group(1).replace(",", ""))
+
+    def sessions(self) -> dict[str, str]:
+        """{endpoint: name} of every VM on the account.
+
+        Colab's CLI can print an empty list when sign-in fails, so an empty
+        list is believed only if the sign-in is known to work.
+        """
+        reply = self.colab("sessions")
+        found = {endpoint: name for name, endpoint in SESSION_LINE.findall(reply.out)}
+        if reply.code != 0 or (not found and "No active sessions" not in reply.out):
+            raise ServiceProblem(f"could not list Colab sessions: {tail(reply.out)}")
+        if not found:
+            self.account()
+        return found
+
+    # ---- submitting ----
+
+    def allocate(self, attempt: Attempt) -> None:
+        self.store.move(attempt, sessions_before=sorted(self.sessions()))
+        self.store.move(attempt, submit=st.SUBMITTING)
+        args = ["new", "-s", attempt.name] + (["--gpu", "T4"] if attempt.need_gpu else [])
+        # No retries inside the CLI: a refusal of the second request could
+        # otherwise hide a first request that did create a VM.
+        reply = self.colab(
+            *args,
+            timeout=seconds_setting("GPUX_NEW_WAIT", 660),
+            env={"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_REQUEST_TIMEOUT": "300"},
+        )
+        state = classify_new(reply)
+        if state == st.REJECTED:
+            self.store.move(attempt, submit=st.REJECTED, detail=tail(reply.out))
+            return
+        if not self.reconcile(attempt):
+            self.store.move(attempt, submit=st.UNKNOWN, detail=tail(reply.out) or "no reply from Colab")
+
+    def reconcile(self, attempt: Attempt) -> bool:
+        """Accept if gpux's private session list ties our name to a live VM."""
+        try:
+            sessions = self.sessions()
+        except ServiceProblem:
+            return False
+        endpoint = next((e for e, name in sessions.items() if name == attempt.name), None)
+        if not endpoint:
+            return False
+        self.store.move(attempt, submit=st.ACCEPTED, endpoint=endpoint, detail="")
+        return True
+
+    def unexplained(self, attempt: Attempt) -> list[str]:
+        """VMs that appeared around an unclear allocation. Not proof of anything."""
+        known = {a.endpoint for a in self.store.all()} | set(attempt.sessions_before or [])
+        return [e for e, name in self.sessions().items() if e not in known and name == "?"]
+
+    # ---- running ----
+
+    def run(self, attempt: Attempt, payload: str, say: Say, log: Say) -> None:
+        self.allocate(attempt)
+        if attempt.submit != st.ACCEPTED:
+            return
+        say("Colab machine is ready")
+        self.launch(attempt, payload, log)
+        # Only stop the VM once the script is known to have ended, or its time
+        # is long over. An unclear launch might still be working.
+        if attempt.launch in (st.FINISHED, st.NOT_STARTED, st.LOST):
+            self.release(attempt)
+
+    def launch(self, attempt: Attempt, payload: str, log: Say) -> None:
+        folder = self.folder(attempt)
+        fd, path = tempfile.mkstemp(suffix=".py", prefix="gpux-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        self.store.move(attempt, launch=st.SENDING)
+        config = str(self.store.colab_config)
+        proc = self.tool.start(["--config", config, "exec", "-s", attempt.name, "-f", path, "--timeout", "0"])
+        reader = LineReader(proc)
+        launch_by = time.monotonic() + self.launch_wait
+        finish_by = None
+        reported = False
+        try:
+            with open(folder / "log.txt", "w", encoding="utf-8") as saved:
+                while not reported:
+                    deadline = finish_by or launch_by
+                    try:
+                        line = reader.next(max(0.01, min(5, deadline - time.monotonic())))
+                    except queue.Empty:
+                        if time.monotonic() >= deadline:
+                            break
+                        continue
+                    if line is None:
+                        break
+                    saved.write(line + "\n")
+                    saved.flush()
+                    if remote.find_marker(line, remote.STARTED, attempt.attempt_id):
+                        self.store.move(attempt, launch=st.STARTED)
+                        finish_by = time.monotonic() + attempt.time_limit + self.local_extra
+                    elif remote.find_marker(line, remote.RESULT, attempt.attempt_id) or remote.find_marker(
+                        line, remote.NOT_STARTED, attempt.attempt_id
+                    ):
+                        reported = True
+                    elif finish_by is not None:
+                        log(line)
+        finally:
+            if reported:
+                try:  # let the CLI close its connection normally
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
+            kill(proc)
+            os.unlink(path)
+
+        if attempt.launch == st.SENDING and not reported:
+            # No marker was heard. The wrapper also leaves one as a file.
+            if self._fetch(attempt, "started.json"):
+                self.store.move(attempt, launch=st.STARTED)
+                finish_by = time.monotonic() + attempt.time_limit + self.local_extra
+            elif not self._fetch(attempt, "result.json"):
+                self.store.move(
+                    attempt,
+                    launch=st.LAUNCH_UNKNOWN,
+                    detail="Colab did not confirm that the script started, but it may have",
+                )
+                return
+        while not self.collect(attempt):
+            if finish_by is None or time.monotonic() >= finish_by:
+                self.store.move(attempt, launch=st.LOST, detail="the outcome could not be recovered")
+                return
+            time.sleep(self.poll)
+
+    def _fetch(self, attempt: Attempt, name: str) -> bool:
+        publish = remote.FOLDERS["colab"][1].format(id=attempt.attempt_id)
+        target = self.folder(attempt) / name
+        partial = target.with_name(name + ".part")
+        reply = self.colab("download", "-s", attempt.name, f"{publish}/{name}", str(partial), timeout=900)
+        if reply.code != 0 or not partial.exists():
+            return False
+        partial.replace(target)
+        return True
+
+    def collect(self, attempt: Attempt) -> bool:
+        """True once the wrapper's report is in hand."""
+        folder = self.folder(attempt)
+        self._fetch(attempt, "result.json")
+        result = read_result(folder, attempt.attempt_id)
+        if not result:
+            return False
+        if result.get("files"):
+            got = self._fetch(attempt, "outputs.zip") or self._fetch(attempt, "outputs.zip")
+            if not got:
+                result = {**result, "complete": False, "download_failed": True}
+        unpack_outputs(folder)
+        self.apply_result(attempt, result)
+        return True
+
+    def check(self, attempt: Attempt, say: Say) -> None:
+        if attempt.submit == st.UNKNOWN and not self.reconcile(attempt):
+            say("cannot confirm whether Colab created a VM for this run")
+            for endpoint in self.unexplained(attempt):
+                say(f"a VM gpux cannot identify is running. If it is yours to stop: colab stop -s {endpoint}")
+            return
+        if attempt.submit != st.ACCEPTED or attempt.settled or attempt.released:
+            return
+        if attempt.launch == st.NOT_SENT:
+            self.store.move(attempt, detail="the VM was created, but the script was never sent")
+            return
+        if attempt.endpoint not in self.sessions():
+            self.store.move(attempt, launch=st.LOST, detail="the VM is gone and left no result", released=True)
+        elif not self.collect(attempt):
+            self.store.move(attempt, detail="no result yet; the VM is still up")
+
+    # ---- cleaning up ----
+
+    def verify(self, attempt: Attempt) -> Proof:
+        account = self.same_account(attempt)
+        if not account.ok:
+            return account
+        if attempt.submit == st.UNKNOWN:
+            self.reconcile(attempt)
+        if not attempt.endpoint:
+            return Proof(False, "Colab never told gpux which VM this was, so gpux cannot prove ownership")
+        try:
+            sessions = self.sessions()
+        except ServiceProblem as e:
+            return Proof(False, str(e))
+        if attempt.endpoint not in sessions:
+            return Proof(False, "it no longer exists", gone=True)
+        return Proof(True, "endpoint matches")
+
+    def release(self, attempt: Attempt) -> Proof:
+        proof = self.verify(attempt)
+        if proof.ok:
+            reply = self.colab("stop", "-s", attempt.endpoint)
+            try:
+                proof = (
+                    Proof(True, "stopped")
+                    if attempt.endpoint not in self.sessions()
+                    else Proof(False, f"Colab did not stop it ({tail(reply.out)})")
+                )
+            except ServiceProblem as e:
+                proof = Proof(False, f"could not confirm that it stopped ({e})")
+        if proof.ok or proof.gone:
+            self.store.move(attempt, released=True, release_error="")
+        else:
+            self.store.move(attempt, release_error=proof.reason)
+        return proof
+
+
+BACKENDS = {"kaggle": Kaggle, "colab": Colab}

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Imitates the parts of Kaggle CLI 2.2.6 that gpux uses."""
+import json, os, shutil, sys, time
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from common import *
+
+record("kaggle")
+args = sys.argv[1:]
+URL = "https://api.kaggle.com/v1/kernels.KernelsApiService/"
+
+
+def opt(flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def http(code, text, method):
+    fail(f"{code} {'Client' if code < 500 else 'Server'} Error: {text} for url: {URL}{method}")
+
+
+def find(data, ref, method):
+    owner, slug, version = (ref.split("/") + [None])[:3]
+    book = data.get(f"{owner}/{slug}")
+    if not book:
+        http(403, "Forbidden", method)
+    index = int(version) - 1 if version else len(book["versions"]) - 1
+    if not 0 <= index < len(book["versions"]):
+        http(404, "Not Found", method)
+    return book, book["versions"][index]
+
+
+if args == ["--version"]:
+    print("Kaggle CLI 2.2.6")
+elif args[0] == "quota":
+    if scenario("kaggle_signed_out"):
+        fail("You are not authenticated")
+    left = scenario("quota", 29.5)
+    print(json.dumps([{"resource": "GPU", "used": "0.5h", "remaining": f"{left}h", "total": "30.00h", "refreshAt": "x"}]))
+elif args[:2] == ["config", "view"]:
+    print(f"Configuration values from /x\n- username: {scenario('kaggle_user', 'student')}\n- path: None")
+elif args[:2] == ["kernels", "push"]:
+    mode = scenario("push", "ok")
+    here = Path(opt("-p"))
+    meta = json.loads((here / "kernel-metadata.json").read_text())
+    source = (here / meta["code_file"]).read_text()
+    if mode == "invalid":
+        fail("Title must be at least five characters")
+    if mode in ("400", "401", "403", "429", "500", "503"):
+        http(int(mode), "Nope", "SaveKernel")
+    if mode == "generic_error_unsaved":
+        fail("Kernel push error: Something went wrong")
+    if mode == "dropped_unsaved":
+        fail("ConnectionError: ('Connection aborted.')")
+    if mode == "interrupted":
+        print("User cancelled operation")
+        sys.exit(0)
+    with state("kaggle") as data:
+        book = data.setdefault(meta["id"], {"id": 1000 + len(data), "versions": []})
+        book["versions"].append({"source": source, "polls": 0})
+        if mode == "dropped_saved_twice":
+            book["versions"].append({"source": source, "polls": 0})
+        number = len(book["versions"])
+    f = folder("kaggle", attempt_of(source))
+    f.mkdir(parents=True, exist_ok=True)
+    if scenario("run_payload", True):
+        with open(f / "raw.log", "w") as log:
+            execute("kaggle", source, log)
+    if mode.startswith("dropped_saved"):
+        fail("ConnectionError: ('Connection aborted.', RemoteDisconnected())")
+    if mode == "generic_error_saved":
+        fail("Kernel push error: An unexpected error occurred")
+    print(f"Kernel version {number} successfully pushed.  Please check progress at https://www.kaggle.com/code/{meta['id']}")
+elif args[:2] == ["kernels", "status"]:
+    with state("kaggle") as data:
+        book, v = find(data, args[2], "GetKernelSessionStatus")
+        v["polls"] += 1
+        if v["polls"] <= scenario("queued_polls", 0):
+            status = "QUEUED"
+        elif v["polls"] <= scenario("queued_polls", 0) + scenario("running_polls", 1):
+            status = "RUNNING"
+        else:
+            status = scenario("final_status", "COMPLETE")
+    print(f'{args[2]} has status "KernelWorkerStatus.{status}"')
+elif args[:2] == ["kernels", "pull"]:
+    with state("kaggle") as data:
+        book, v = find(data, args[2], "GetKernel")
+    here = Path(opt("-p"))
+    here.mkdir(parents=True, exist_ok=True)
+    ref = "/".join(args[2].split("/")[:2])
+    (here / "code.py").write_text(v["source"])
+    (here / "kernel-metadata.json").write_text(json.dumps({"id": ref, "id_no": book["id"], "code_file": "code.py"}))
+elif args[:2] == ["kernels", "logs"]:
+    with state("kaggle") as data:
+        book, v = find(data, args[3], "Logs")
+        v["follows"] = v.get("follows", 0) + 1
+        follows = v["follows"]
+    text = (folder("kaggle", attempt_of(v["source"])) / "raw.log").read_text().splitlines()
+    if follows <= scenario("follower_quits", 0):
+        text = text[:4]
+    print("\n".join(text), flush=True)
+elif args[:2] == ["kernels", "output"]:
+    if scenario("output_fails"):
+        http(500, "Oops", "ListKernelSessionOutput")
+    with state("kaggle") as data:
+        book, v = find(data, args[2], "ListKernelSessionOutput")
+    here = Path(opt("-p"))
+    f = folder("kaggle", attempt_of(v["source"]))
+    if not scenario("no_result"):
+        for name in ("result.json", "outputs.zip", "started.json"):
+            if (f / name).exists():
+                shutil.copy(f / name, here / name)
+        raw = (f / "raw.log").read_text() if (f / "raw.log").exists() else ""
+        events = [{"stream_name": "stdout", "time": 1, "data": l} for l in raw.splitlines(True)]
+        events.append({"stream_name": "stderr", "time": 2, "data": "[NbConvertApp] noise\n"})
+        (here / f"{args[2].split('/')[1]}.log").write_text(json.dumps(events))
+elif args[:2] == ["kernels", "delete"]:
+    if scenario("delete_fails"):
+        http(500, "Oops", "DeleteKernel")
+    with state("kaggle") as data:
+        find(data, args[2], "DeleteKernel")
+        del data[args[2]]
+else:
+    fail(f"fake kaggle: unexpected {args}", 2)

@@ -175,3 +175,8 @@ def test_markers_from_other_attempts_are_ignored():
 def test_hash_ignores_line_endings_only():
     assert remote.source_hash("a\nb\n") == remote.source_hash("a\r\nb")
     assert remote.source_hash("a\nb") != remote.source_hash("a\nc")
+
+
+def test_marker_gets_its_own_line_after_a_progress_bar(run):
+    out, result, _ = run("print('50%', end='')")
+    assert "50%\nGPUX_RESULT" in out and result["exit_code"] == 0

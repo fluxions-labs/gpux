@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Imitates the parts of Colab CLI 0.8.1 that gpux uses."""
+import json, os, shutil, sys, time, uuid
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from common import *
+
+record("colab")
+args = sys.argv[1:]
+config = None
+if args[0] == "--config":
+    config, args = Path(args[1]), args[2:]
+
+
+def opt(flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def names():
+    return json.loads(config.read_text()) if config and config.exists() else {}
+
+
+def save(sessions):
+    config.write_text(json.dumps(sessions))
+
+
+def endpoint_of(name):
+    found = names().get(name)
+    with state("colab") as vms:
+        if not found or found["endpoint"] not in vms:
+            print(f"[colab] Session '{name}' not found.")
+            sys.exit(1)
+    return found["endpoint"]
+
+
+if args == ["version"]:
+    print("Version: 0.8.1")
+elif args == ["whoami"]:
+    if scenario("colab_signed_out"):
+        fail("[colab] whoami: no credentials")
+    print(f"Auth provider: oauth2\nEmail:         {scenario('colab_user', 'student@example.com')}\nScopes:")
+    for s in scenario("scopes", ["colaboratory", "userinfo.email"]):
+        print(f"  - https://www.googleapis.com/auth/{s}")
+elif args == ["usage"]:
+    print("Current balance: 799.40 compute units\nUsage rate: 0.00/hr")
+elif args == ["sessions"]:
+    with state("colab") as vms:
+        vms = dict(vms)
+    if scenario("colab_signed_out"):
+        vms = {}
+    if not vms:
+        print("[colab] No active sessions found on server.")
+    known = {s["endpoint"]: n for n, s in names().items()}
+    for e in vms:
+        print(f"[{known.get(e, '?')}] {e} | Hardware: T4 | Shape: Standard | Variant: GPU")
+elif args[0] == "new":
+    mode = scenario("new", "ok")
+    assert os.environ.get("COLAB_CLI_ASSIGN_RETRIES") == "0"
+    print(f"[colab] Creating session '{opt('-s')}'...")
+    if mode == "412":
+        fail("[colab] Allocation refused (precondition failed). This can mean too many active sessions")
+    if mode == "400":
+        fail("[colab] Backend rejected accelerator 'T4'. You may not have quota")
+    if mode == "503":
+        fail("[colab] Backend returned HTTP 503 while allocating T4.")
+    endpoint = "vm-" + uuid.uuid4().hex[:8]
+    with state("colab") as vms:
+        vms[endpoint] = {}
+    if mode == "timeout_allocated":
+        fail("[colab] Allocation request for T4 timed out.")
+    save({**names(), opt("-s"): {"endpoint": endpoint, "token": "SECRET-TOKEN"}})
+    if mode == "timeout_but_saved":
+        fail("ReadTimeout")
+    print("[colab] Session READY.")
+elif args[0] == "exec":
+    endpoint_of(opt("-s"))
+    assert opt("--timeout") == "0"
+    mode = scenario("exec", "ok")
+    source = Path(opt("-f")).read_text()
+    f = folder("colab", attempt_of(source))
+    if mode == "dropped_before_start":
+        fail("ConnectionError: websocket closed")
+    if mode == "silent":
+        time.sleep(60)
+    if mode in ("dropped_after_start", "dropped_but_ran"):
+        execute("colab", source, subprocess.DEVNULL)
+        if mode == "dropped_after_start":
+            print("GPUX_STARTED " + (f / "publish" / "started.json").read_text(), flush=True)
+        fail("ConnectionError: websocket closed")
+    execute("colab", source, None)
+elif args[0] == "download":
+    endpoint_of(opt("-s"))
+    source, target = args[3], args[4]
+    if not Path(source).exists():
+        print(f"[colab] Download failed: File or directory not found: {source}")
+        sys.exit(1)
+    shutil.copy(source, target)
+elif args[0] == "stop":
+    assert "--all" not in args
+    if scenario("stop_fails"):
+        fail("HTTP 500")
+    with state("colab") as vms:
+        if opt("-s") not in vms:
+            fail("not found")
+        del vms[opt("-s")]
+    print("[colab] Session terminated.")
+else:
+    fail(f"fake colab: unexpected {args}", 2)

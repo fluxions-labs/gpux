@@ -2,142 +2,120 @@
 
 # gpux
 
-Run single-file Python jobs on your Colab and Kaggle accounts from the terminal.
-gpux streams logs, downloads output files, and reports GPU utilization and memory use.
+**Run any Python script on a free GPU with one command.**
 
 [![CI](https://github.com/mrinalchaturvedi27/gpux/actions/workflows/ci.yml/badge.svg)](https://github.com/mrinalchaturvedi27/gpux/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/gpux-cli)](https://pypi.org/project/gpux-cli/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/mrinalchaturvedi27/gpux/blob/main/LICENSE)
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mrinalchaturvedi27/gpux/blob/main/examples/try_gpux.ipynb)
+
+`gpux` runs a single-file Python script on your own free Colab or Kaggle GPUs from the terminal. It streams logs, brings output files back to `runs/`, and reports how busy the GPU was.
 
 ## Install
 
 Requires macOS or Linux, Python 3.10+, and [pipx](https://pipx.pypa.io).
 
 ```sh
-pipx install gpux-cli
-gpux setup
-gpux train.py
+pipx install gpux-cli && gpux setup
 ```
 
-The PyPI package is `gpux-cli`. The command is `gpux`. Run `pipx ensurepath`
-and open a new terminal if `gpux` is missing from your `PATH`.
+The PyPI package is `gpux-cli`; the command is `gpux` (the `gpux` package on PyPI is a different project). If `gpux` isn't found, run `pipx ensurepath` and open a new terminal.
 
-`gpux setup` offers to install the provider CLIs and walks you through signing in.
-You can use either provider or both.
+`gpux setup` offers to install the Colab and Kaggle command-line tools and signs you in. Either service works alone.
 
-| Provider | CLI | Python | Account setup |
-| --- | --- | --- | --- |
-| Colab | `google-colab-cli` (tested with 0.8.1) | 3.12+ | Choose **Select all** on the Google permissions screen. |
-| Kaggle | `kaggle` (tested with 2.2.6) | 3.11+ | Verify your phone number in [Kaggle settings](https://www.kaggle.com/settings) to enable GPU access. |
+- **Colab**: tick **Select all** on the Google permissions screen (`google-colab-cli`, Python 3.12+).
+- **Kaggle**: verify your phone number in [Kaggle settings](https://www.kaggle.com/settings) to enable GPUs (`kaggle`, Python 3.11+).
 
-For a manual install, run `pipx install google-colab-cli` or `pipx install kaggle`.
-The Colab notebook linked above demos `--local` on the notebook's CPU.
+The **Open in Colab** badge above runs a `--local` demo on the notebook's CPU, not a GPU.
+
+## Quick start
+
+Your script needs no changes to run. To compare runs, let it accept a flag and print a `GPUX_METRIC` line:
+
+```python
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--lr", type=float, default=0.01)
+args = parser.parse_args()
+
+accuracy = train(lr=args.lr)  # replace with your own training code
+print(f"GPUX_METRIC accuracy={accuracy:.4f}")
+```
+
+Run one job, or race several values at once:
+
+```sh
+gpux train.py -- --lr 0.01
+gpux race train.py lr=1,0.1,0.01
+```
+
+Output from racing [examples/digits.py](https://github.com/mrinalchaturvedi27/gpux/blob/main/examples/digits.py) with `lr=1,0.1,0.01 --on colab`:
+
+```text
+Job      Ran on  Time  accuracy  Result
+-------  ------  ----  --------  --------
+lr=1     Colab   19s   0.0781    finished
+lr=0.1   Colab   19s   0.9798    finished
+lr=0.01  Colab   17s   0.9824 *  finished
+* best
+```
+
+To try it yourself, clone this repository and run `gpux examples/digits.py`.
+
+## Features
+
+- **No notebooks required**: run a local Python file on a free Colab or Kaggle GPU straight from your terminal.
+- **Live logs and GPU stats**: watch output as it runs and get a report of GPU utilization and memory use.
+- **Automatic file retrieval**: files written to the working directory come back to `runs/`.
+- **Parallel experiments**: queue multiple scripts across both services, or race settings and seeds side by side.
+- **Resumable runs**: restart a script with the files it saved, so it can continue from its own checkpoint.
+- **Safe retries and cleanup**: jobs are sent again only when `gpux` is certain the first never started, and `gpux clean` asks before removing only what it can prove it created.
 
 ## Usage
 
-```sh
-gpux train.py -- --epochs 5
-gpux train.py --pip timm --pip 'einops>=0.8'
-gpux train.py --local
-gpux a.py b.py c.py
-gpux race train.py lr=0.1,0.01 --seeds 3
-```
-
-- `--` passes arguments to each script. Each job runs one Python file.
-- Repeat `--pip` for packages to install on the remote machine. Installation has
-  a separate 10-minute limit. The report suggests a package when it detects a
-  missing import.
-- `--local` runs one script on your computer for up to a minute using gpux's
-  Python environment. It skips remote submission and package installation.
-- Multiple scripts form a queue. Colab and Kaggle each take a job when available.
-- `race` runs the script once per setting, passing arguments such as `--lr 0.1`.
-  `--seeds N` adds `--seed 0` through `--seed N-1` for each setting and can also
-  be used on its own. Print `GPUX_METRIC accuracy=0.97` to compare a metric across
-  jobs. Seeded races report the mean and range across successful seeds.
-
-Run `gpux --help` or `gpux <command> --help` for all options. For a runnable
-example, clone this repository and run `gpux examples/digits.py`.
-
-## Output and checkpoints
-
-Files written to the script's working directory are downloaded to
-`runs/<run-id>/<provider>/<attempt-id>/outputs/`. The packer takes smaller files
-first, up to 500 MiB on Colab or 2 GiB on Kaggle. Put datasets in `/tmp` to keep
-them out of the output bundle.
-
-Run `resume` from the original project directory, using the run ID under `runs/`.
-
-```sh
-gpux resume RUN_ID --time-limit 1h
-```
-
-gpux reruns the script with its original arguments and restores the downloaded
-files. In a PyTorch script, load the checkpoint after creating the model.
-
-```python
-from pathlib import Path
-
-checkpoint = Path("model.pt")
-if checkpoint.exists():
-    model.load_state_dict(torch.load(checkpoint, map_location="cpu"))
-```
-
-Save to the same path during training with `torch.save(model.state_dict(), checkpoint)`.
-For a queue or race, each job gets its own files. Use `--incomplete` if the packer
-skipped files and your script can resume without them.
-
-Resume checks the size of the generated script, including the compressed files,
-before contacting either provider. gpux caps that script at 9.5 MB on Colab and
-1 MB on Kaggle. For files that compress poorly, that leaves roughly 7 MB and
-700 KB respectively, depending on the size of the script. In auto mode, gpux
-skips providers where the payload is too large. Use `--on colab` or `--on kaggle`
-to override the original provider choice.
-
-## Quota and time limits
-
-- `gpux quota` shows Kaggle GPU hours and Colab compute units.
-- `--on auto` prefers Kaggle unless the estimated job budget would leave less
-  than three hours of Kaggle quota. Set `GPUX_KAGGLE_RESERVE` in seconds to change
-  that threshold. Colab offers free T4s when available and may spend compute
-  units if your account has a balance.
-- `--time-limit` limits script execution. It defaults to `30m` and accepts up to
-  `6h`. Queueing and package installation are timed separately.
-- After two minutes in the Kaggle queue, an interactive single-script run may
-  offer to switch to Colab. After `--queue-limit` (default `20m`), gpux stops
-  waiting and leaves the job queued.
-
-## Check and clean up
-
-Use `gpux check` to revisit unfinished runs or `gpux check <run-id>` to inspect
-one run. It can recover results and retry downloads. gpux resubmits a job only
-when it can confirm the previous attempt never started.
-
-`gpux clean` lists the notebooks and VMs it can verify it created and asks before
-removing them. Kaggle cleanup deletes the notebook and its remote output. Use
-**Copy & Edit** in Kaggle first if you want to keep the notebook. Use
-`gpux clean <run-id> --forget` to stop tracking an unconfirmed submission without
-deleting anything remotely.
-
-Run records default to `~/.local/state/gpux/`. Results stay in `runs/` in the
-directory where you launched the job. Keep secrets out of scripts and `--env`
-values, which may be saved in provider notebooks or CLI history.
-
-## Exit status
-
-| Code | Meaning |
+| Command | What it does |
 | --- | --- |
-| Script's exit code | `128 + signal` if the script was killed by a signal |
-| `123` | Run pending, outcome unknown, or results unavailable |
-| `124` | Script hit the time limit |
-| `125` | Script never started |
+| `gpux train.py` | Run one script on a free GPU |
+| `gpux train.py -- --epochs 5` | Pass arguments to the script |
+| `gpux a.py b.py c.py` | Run a queue of scripts shared by Colab and Kaggle |
+| `gpux race train.py lr=0.1,0.01` | Try several values at once, side by side |
+| `gpux race train.py --seeds 5` | Repeat with `--seed 0` to `--seed 4` and report the mean (your script must accept `--seed`) |
+| `gpux resume <run-id>` | Run it again, starting with the files it saved |
+| `gpux train.py --pip timm` | Install a package on the remote machine first |
+| `gpux train.py --local` | Run a quick check on your computer, with no GPU |
+| `gpux quota` | Show Kaggle GPU hours and Colab compute units |
+| `gpux check` | Revisit unfinished runs and recover results |
+| `gpux clean` | Remove notebooks and VMs `gpux` can prove it created |
 
-Queues and races exit `0` if every job succeeds and `1` otherwise.
+## How it works
+
+gpux uses the official Colab and Kaggle command-line tools, signed in to your own accounts. It sends your script to whichever service can take it, follows the logs, and downloads the results to `runs/` on your computer. With several jobs, both services work at once, each taking the next job when it is free.
+
+## Good to know
+
+- **A race does not speed up one run.** It runs separate jobs side by side.
+- **Kaggle can queue.** After 2 minutes, gpux may offer to switch a single run to Colab. After 20 minutes it stops waiting, and `gpux check` collects the result later.
+- **Secrets.** Never put secrets in your script or in `--env`. Values may be saved in provider notebooks or CLI history.
+- **Resume size limits.** `gpux resume` restores about 7 MB of saved files on Colab and 700 KB on Kaggle (depends on compression). Your script has to load its own checkpoint.
+
+<details>
+<summary>Limits, quota, files and cleanup</summary>
+
+- **Time limits.** `--time-limit` defaults to `30m` (up to `6h`). Package installation via `--pip` has a separate 10-minute limit. `--queue-limit` defaults to `20m`.
+- **Quota routing.** `--on auto` prefers Kaggle unless the job would leave less than 3 hours of Kaggle quota (`GPUX_KAGGLE_RESERVE` in seconds). Colab may spend compute units if your account has a balance.
+- **Output files.** Downloaded to `runs/<run-id>/<provider>/<attempt-id>/outputs/`, up to 500 MiB on Colab or 2 GiB on Kaggle. Put datasets in `/tmp` to keep them out of the bundle.
+- **Local checks.** `--local` runs for up to a minute in `gpux`'s Python environment and skips package installation.
+- **Resume details.** `gpux` caps the generated script (including compressed files) at 9.5 MB on Colab and 1 MB on Kaggle. Run `gpux resume` from the original project directory.
+- **Cleanup.** `gpux clean` lists only resources it can verify it created and asks first. Kaggle cleanup deletes the notebook and its remote output. Use **Copy & Edit** on Kaggle first if you want to keep it. Use `gpux clean <run-id> --forget` to stop tracking an unconfirmed submission without deleting anything remotely.
+- **State.** Run records default to `~/.local/state/gpux/`.
+- **Exit codes.** Returns the script's exit code (`128 + signal` if killed), `123` if pending/unknown/results unavailable, `124` on time limit, `125` if never started. Queues and races exit `0` if all jobs succeed and `1` otherwise.
+
+</details>
 
 ## Contributing
 
-See [CONTRIBUTING.md](https://github.com/mrinalchaturvedi27/gpux/blob/main/CONTRIBUTING.md)
-for development setup and [CHANGELOG.md](https://github.com/mrinalchaturvedi27/gpux/blob/main/CHANGELOG.md)
-for release history. The test suite uses fake providers and runs without accounts.
+See [CONTRIBUTING.md](https://github.com/mrinalchaturvedi27/gpux/blob/main/CONTRIBUTING.md) for setup and tests, which need no Colab or Kaggle account. Release history is in [CHANGELOG.md](https://github.com/mrinalchaturvedi27/gpux/blob/main/CHANGELOG.md).
 
 ## License
 

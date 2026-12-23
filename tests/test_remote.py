@@ -15,7 +15,7 @@ from gpux import remote
 
 @pytest.fixture
 def run(tmp_path):
-    def _run(source, *, attempt="abc123", gpu=None, need_gpu=False, repeat=1, **kw):
+    def _run(source, *, attempt="abc123", gpu=None, need_gpu=False, repeat=1, smi="", **kw):
         folders = (str(tmp_path / "work" / "{id}"), str(tmp_path / "publish"))
         payload = remote.build(
             attempt_id=attempt, service="colab", script_name="train.py",
@@ -25,11 +25,11 @@ def run(tmp_path):
         path = tmp_path / "payload.py"
         path.write_text(payload)
         env = dict(os.environ)
-        if gpu:
+        if gpu or smi:
             bin_dir = tmp_path / "bin"
             bin_dir.mkdir(exist_ok=True)
             fake = bin_dir / "nvidia-smi"
-            fake.write_text("#!/bin/sh\n" + "".join(f"echo '{g}'\n" for g in gpu))
+            fake.write_text("#!/bin/sh\n" + "".join(f"echo '{g}'\n" for g in gpu or []) + smi)
             fake.chmod(0o755)
             env["PATH"] = f"{bin_dir}:{env['PATH']}"
         for _ in range(repeat):
@@ -180,3 +180,25 @@ def test_hash_ignores_line_endings_only():
 def test_marker_gets_its_own_line_after_a_progress_bar(run):
     out, result, _ = run("print('50%', end='')")
     assert "50%\nGPUX_RESULT" in out and result["exit_code"] == 0
+
+
+STREAMING_SMI = """#!/bin/sh
+case "$*" in *-lms*) ;; *) echo '0, Tesla T4, 0, 3, 15360'; exit;; esac
+i=0
+while :; do
+  i=$((i+1)); util=0; [ $i -eq 4 ] && util=97
+  echo "0, Tesla T4, $util, 300, 15360"; sleep 0.25
+done
+"""
+
+
+def test_a_short_burst_is_seen_and_the_monitor_is_stopped(run, tmp_path):
+    (tmp_path / "bin").mkdir()
+    # `run` writes its own nvidia-smi, so hide a streaming one behind it.
+    real = tmp_path / "bin" / "smi-stream"
+    real.write_text(STREAMING_SMI)
+    real.chmod(0o755)
+    _, result, _ = run("import time; time.sleep(2)", need_gpu=True, smi=f'exec "{real}" "$@"')
+    assert result["gpus"][0]["max_util"] == 97 and result["gpus"][0]["peak_mb"] == 300
+    left = subprocess.run(["pgrep", "-f", str(real)], capture_output=True, text=True).stdout
+    assert left == ""

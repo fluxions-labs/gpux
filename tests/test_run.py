@@ -208,9 +208,10 @@ def test_tips():
         gpus = [{**gpu, **g} for g in kw.pop("gpus", [{}])]
         return report.tip({**base, "gpus": gpus, **kw}, "kaggle")
 
-    idle = {"avg_util": 0, "max_util": 0}
+    idle = {"avg_util": 0, "max_util": 0, "peak_mb": 3}
     assert "kept busy" in tip()
-    assert "did nothing" in tip(gpus=[idle])
+    assert "saw no GPU work" in tip(gpus=[idle]) and "can be missed" in tip(gpus=[idle])
+    assert "only briefly" in tip(gpus=[{**idle, "peak_mb": 300}])
     assert "sat idle" in tip(gpus=[{}, idle])
     assert "mostly waiting" in tip(gpus=[{"avg_util": 10}])
     assert "larger batch" in tip(gpus=[{"avg_util": 35}, idle])

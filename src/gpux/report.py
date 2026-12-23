@@ -63,9 +63,10 @@ def tip(result: dict, service: str) -> str:
     if result["exit_code"] != 0 or not gpus:
         return ""
     if all(g["max_util"] < 5 for g in gpus):
-        if result["seconds"] < 10:
-            return "Too short to measure the GPU."
-        return "The GPU did nothing. Move both the model and the data to 'cuda'."
+        if any(g["peak_mb"] > 50 for g in gpus):
+            return "Your script put data on the GPU but used it only briefly."
+        # Sampling can miss a short burst, so never claim the GPU did nothing.
+        return "gpux saw no GPU work. Check that the model and data are on 'cuda'. Very short bursts can be missed."
     if result["seconds"] < 20:
         return "Too short to judge how well the GPU was used."
     busiest = max(gpus, key=lambda g: g["avg_util"])

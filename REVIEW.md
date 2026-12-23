@@ -26,7 +26,7 @@
 - Kaggle deletes by name, so an edit made between the last check and the deletion is lost.
 - A process that starts its own session escapes the time limit's cleanup. It ends when the machine does.
 - If Colab creates a VM but its reply is lost, gpux can point at the likely VM but will not stop it.
-- GPU use is sampled every 2 seconds, so very short runs are not judged.
+- GPU use is sampled four times a second, so a very short burst can still be missed.
 
 ## Questions an interviewer might ask
 

@@ -112,23 +112,25 @@ def gpux_main(config):
             json.dump(dict(data, attempt=attempt), f)
         os.replace(path + ".tmp", path)
 
-    def query_gpus():
-        fields = "index,name,utilization.gpu,memory.used,memory.total"
+    smi = [
+        "nvidia-smi",
+        "--query-gpu=index,name,utilization.gpu,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ]
+
+    def parse_gpu(line):
+        parts = [p.strip() for p in line.split(",")]
         try:
-            text = subprocess.run(
-                ["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=20, check=True,
-            ).stdout
+            return parts[0], parts[1], float(parts[2]), float(parts[3]), float(parts[4])
+        except (IndexError, ValueError):
+            return None
+
+    def has_gpu():
+        try:
+            text = subprocess.run(smi, capture_output=True, text=True, timeout=20, check=True).stdout
         except (OSError, subprocess.SubprocessError):
-            return []
-        rows = []
-        for line in text.strip().splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            try:
-                rows.append((parts[0], parts[1], float(parts[2]), float(parts[3]), float(parts[4])))
-            except (IndexError, ValueError):
-                pass
-        return rows
+            return False
+        return any(parse_gpu(line) for line in text.splitlines())
 
     os.makedirs(work, exist_ok=True)
     os.makedirs(publish, exist_ok=True)
@@ -140,7 +142,7 @@ def gpux_main(config):
         print("gpux: this attempt already ran here, not starting it again", flush=True)
         return
 
-    if config["need_gpu"] and not query_gpus():
+    if config["need_gpu"] and not has_gpu():
         report = {"status": "not_started", "reason": "no_gpu"}
         write_json("result.json", report)
         emit("GPUX_NOT_STARTED", report)
@@ -158,18 +160,31 @@ def gpux_main(config):
     env["GPUX_OUTPUT_DIR"] = out_dir
 
     # ---- watch the GPU in the background ----
-    stats, done = {}, threading.Event()
+    # One nvidia-smi reports every quarter second. Sampling less often misses
+    # short bursts of work, and starting it anew each time would use the CPU.
+    stats, done, monitor = {}, threading.Event(), []
 
     def watch():
-        while True:
-            for index, name, util, used, total in query_gpus():
+        while not done.is_set():
+            try:
+                process = subprocess.Popen(
+                    smi + ["-lms", "250"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+                )
+            except OSError:
+                return
+            monitor[:] = [process]
+            for line in process.stdout:
+                sample = parse_gpu(line)
+                if not sample or done.is_set():
+                    continue
+                index, name, util, used, total = sample
                 s = stats.setdefault(index, {"name": name, "n": 0, "sum": 0, "max": 0, "peak": 0, "total": total})
                 s["n"] += 1
                 s["sum"] += util
                 s["max"] = max(s["max"], util)
                 s["peak"] = max(s["peak"], used)
-            if done.wait(2):
-                return
+            process.wait()
+            done.wait(0.25)
 
     # ---- pass output through, noting metrics on the way ----
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -262,6 +277,8 @@ def gpux_main(config):
     forward(b"", final=True)
     proc.stdout.close()
     if config["need_gpu"]:
+        for process in monitor:
+            process.terminate()
         watcher.join(5)
 
     code = proc.returncode

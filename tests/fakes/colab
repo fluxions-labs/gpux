@@ -77,10 +77,20 @@ elif args[0] == "exec":
     endpoint_of(opt("-s"))
     assert opt("--timeout") == "0"
     mode = scenario("exec", "ok")
+    if isinstance(mode, list):  # one entry per call, the last one repeating
+        with state("exec_calls") as calls:
+            calls["n"] = calls.get("n", 0) + 1
+            mode = mode[min(calls["n"], len(mode)) - 1]
     source = Path(opt("-f")).read_text()
     f = folder("colab", attempt_of(source))
     if mode == "dropped_before_start":
         fail("ConnectionError: websocket closed")
+    if mode in ("hangs_before_start", "hangs_after_start"):  # what 0.8.1 really does
+        if mode == "hangs_after_start":
+            execute("colab", source, subprocess.DEVNULL)
+            print("GPUX_STARTED " + (f / "publish" / "started.json").read_text(), flush=True)
+        print("RuntimeError: Connection was lost.", flush=True)
+        time.sleep(60)
     if mode == "silent":
         time.sleep(60)
     if mode in ("dropped_after_start", "dropped_but_ran"):
@@ -89,6 +99,16 @@ elif args[0] == "exec":
             print("GPUX_STARTED " + (f / "publish" / "started.json").read_text(), flush=True)
         fail("ConnectionError: websocket closed")
     execute("colab", source, None)
+elif args[0] == "ls":
+    endpoint_of(opt("-s"))
+    fails = scenario("ls_fails")  # True, or only for the "top" folder or gpux's "work" folder
+    if fails is True or fails == ("work" if len(Path(args[3]).name) == 16 else "top"):
+        print("[colab] Error: 502 Server Error")
+        sys.exit(1)
+    if not Path("/" + args[3]).exists():
+        print(f"[colab] Error: File or directory not found: {args[3]}")
+        sys.exit(1)
+    print("\n".join(p.name for p in Path("/" + args[3]).iterdir()))
 elif args[0] == "download":
     endpoint_of(opt("-s"))
     source, target = args[3], args[4]

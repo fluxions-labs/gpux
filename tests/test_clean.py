@@ -23,7 +23,7 @@ def test_nothing_to_clean(world, capsys):
 
 def test_lists_exact_resources_and_no_means_no(world, answer, capsys):
     a = world.run("kaggle")
-    world.scenario(exec="dropped_before_start")
+    world.scenario(exec="dropped_before_start", ls_fails=True)
     b = world.run("colab")
     answer("")
     assert cli.main(["clean"]) == 1
@@ -34,7 +34,7 @@ def test_lists_exact_resources_and_no_means_no(world, answer, capsys):
 
 def test_removes_only_gpux_resources(world, answer, capsys):
     a = world.run("kaggle")
-    world.scenario(exec="dropped_before_start")
+    world.scenario(exec="dropped_before_start", ls_fails=True)
     world.run("colab")
     books = world.remote_state("kaggle")
     books["student/gpux-unrelated-1"] = {"id": 9, "versions": [{"source": "mine", "polls": 0}]}

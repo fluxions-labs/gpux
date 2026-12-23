@@ -18,6 +18,8 @@
 | Colab's 503 is unknown, not a refusal | The request may have reached the server | No automatic fallback when Colab is full |
 | State is saved before each remote step | A crash cannot hide a running job | One extra disk write per step |
 | The wrapper always exits 0 | Kaggle then publishes the files | The real exit code must come from gpux's own report |
+| After a dropped connection, Colab must answer "that folder does not exist" twice, and the VM must be gone, before a retry | The wrapper makes the folder first, so its absence means the script never ran | A failed lookup stops the run instead of retrying |
+| Leaving Kaggle's queue means deleting the notebook, after a last check that it is still queued | Kaggle's CLI has no cancel command | If Kaggle starts the job in the second or two between check and deletion, it might briefly run |
 | Cleanup needs proof, never a name | Deleting is permanent | Some leftovers need a manual look |
 | Official CLIs, not their APIs | They handle sign-in and tokens | Their messages can change, so versions are pinned in the docs |
 

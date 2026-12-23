@@ -59,7 +59,7 @@ def test_no_files_means_nothing_is_reported_missing(world):
 
 
 def test_vm_gone_without_any_result_is_lost(world):
-    world.scenario(exec="dropped_before_start")
+    world.scenario(exec="dropped_before_start", ls_fails=True)
     a = world.run("colab")
     world.set_remote_state("colab", {})
     world.colab.check(a, world.said.append)

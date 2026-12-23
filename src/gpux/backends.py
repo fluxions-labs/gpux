@@ -198,6 +198,7 @@ class Backend:
         self.poll = seconds_setting("GPUX_POLL", 10)
         self.launch_wait = seconds_setting("GPUX_LAUNCH_WAIT", LAUNCH_WAIT)
         self.local_extra = seconds_setting("GPUX_LOCAL_EXTRA", LOCAL_EXTRA)
+        self.drop_wait = seconds_setting("GPUX_DROP_WAIT", 5)
 
     def folder(self, attempt: Attempt) -> Path:
         path = Path(attempt.run_dir) / attempt.service / attempt.attempt_id
@@ -288,6 +289,7 @@ def classify_push(reply: Reply) -> tuple[str, dict]:
 class Kaggle(Backend):
     name = "kaggle"
     label = "Kaggle"
+    offer = None  # set by the scheduler when the user could switch to Colab
 
     def account(self) -> str:
         # `config view` answers from a cache; `quota` proves the sign-in works.
@@ -423,6 +425,7 @@ class Kaggle(Backend):
         queue_until = queued_at + attempt.queue_limit
         say_at = queued_at + 60
         finish_by = None
+        offer = self.offer
         feed: KaggleFeed | None = None
         try:
             while True:
@@ -454,11 +457,36 @@ class Kaggle(Backend):
                     return
                 if feed:
                     self._show(feed, attempt, wait=self.poll)
-                else:
+                elif offer and finish_by is None and offer.accepted(now - queued_at, self.poll):
+                    say("cancelling the Kaggle job first")
+                    if self.withdraw(attempt):
+                        return
+                    say("could not prove it was cancelled before it started, so staying with Kaggle")
+                    offer = None
+                elif not offer:
                     self.cancel.wait(self.poll)
         finally:
             if feed:
                 feed.close()
+
+    def withdraw(self, attempt: Attempt) -> bool:
+        """Cancel a queued job. True only if it never started and no longer can.
+
+        Kaggle's CLI has no cancel command, so this deletes the notebook. The
+        status is read last, right before deleting, to keep the gap in which
+        Kaggle could still start the job as short as possible.
+        """
+        if not self.verify(attempt).ok or self.status(attempt.notebook, attempt.version) != "QUEUED":
+            return False
+        self.tool.run("kernels", "delete", attempt.notebook, "-y")
+        for tries in range(4):  # the list can lag behind the deletion
+            if self.notebook_absent(attempt.notebook):
+                self.store.move(
+                    attempt, launch=st.NOT_STARTED, detail="cancelled while queued", released=True, release_error=""
+                )
+                return True
+            time.sleep(self.poll * tries / 4)
+        return False
 
     def _show(self, feed: "KaggleFeed", attempt: Attempt, wait: float) -> None:
         feed.pump(wait)
@@ -648,6 +676,9 @@ def plain_log(text: str) -> str:
 # Colab
 # --------------------------------------------------------------------------- #
 
+CONNECTION_LOST = "RuntimeError: Connection was lost."
+# Until the wrapper reports a start, an error line can only be the CLI's own.
+CLI_ERROR = re.compile(r"^(\w+\.)*\w*(Error|Exception|Timeout)\b")
 COLAB_REFUSED = re.compile(r"Allocation refused \(precondition failed\)|Backend rejected accelerator")
 SESSION_LINE = re.compile(r"^\[([^\]]*)\] (\S+) \| Hardware:", re.M)
 
@@ -761,17 +792,17 @@ class Colab(Backend):
             self.release(attempt)
             return
         say("Colab machine is ready")
-        self.launch(attempt, payload, log)
+        self.launch(attempt, payload, say, log)
         if self.cancel.is_set() and not attempt.settled and not attempt.result:
             if attempt.launch == st.SENDING:
                 self.store.move(attempt, launch=st.LAUNCH_UNKNOWN)
             self.store.move(attempt, launch=st.LOST, detail="you stopped it")
         # Only stop the VM once the script has ended and its files are here, or
         # its time is long over. An unclear launch might still be working.
-        if attempt.launch in (st.FINISHED, st.NOT_STARTED, st.LOST):
+        if attempt.launch in (st.FINISHED, st.NOT_STARTED, st.LOST) and not attempt.released:
             self.release(attempt)
 
-    def launch(self, attempt: Attempt, payload: str, log: Say) -> None:
+    def launch(self, attempt: Attempt, payload: str, say: Say, log: Say) -> None:
         folder = self.folder(attempt)
         fd, path = tempfile.mkstemp(suffix=".py", prefix="gpux-")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -782,7 +813,10 @@ class Colab(Backend):
         reader = LineReader(proc)
         launch_by = time.monotonic() + self.launch_wait
         finish_by = None
-        reported = False
+        reported = dropped = False
+        # After losing its connection the CLI prints an error but can hang
+        # instead of exiting. An error followed by silence means it is gone.
+        error_at = None
         try:
             with open(folder / "log.txt", "w", encoding="utf-8") as saved:
                 while not reported and not self.cancel.is_set():
@@ -790,11 +824,16 @@ class Colab(Backend):
                     try:
                         line = reader.next(max(0.01, min(0.5, deadline - time.monotonic())))
                     except queue.Empty:
-                        if time.monotonic() >= deadline:
+                        now = time.monotonic()
+                        dropped = error_at is not None and now - error_at >= self.drop_wait
+                        if dropped or now >= deadline:
                             break
                         continue
                     if line is None:
+                        dropped = True
                         break
+                    failed = line.strip() == CONNECTION_LOST or (finish_by is None and CLI_ERROR.match(line))
+                    error_at = time.monotonic() if failed else None
                     saved.write(line + "\n")
                     saved.flush()
                     if remote.find_marker(line, remote.STARTED, attempt.attempt_id):
@@ -818,11 +857,23 @@ class Colab(Backend):
         if self.cancel.is_set() and not reported:
             return
         if attempt.launch == st.SENDING and not reported:
+            if dropped:
+                say("the connection to Colab dropped. Checking whether your script started")
             # No marker was heard. The wrapper also leaves one as a file.
             if self._fetch(attempt, "started.json"):
                 self.store.move(attempt, launch=st.STARTED)
                 finish_by = time.monotonic() + attempt.time_limit + self.local_extra
             elif not self._fetch(attempt, "result.json"):
+                if dropped and self.never_started(attempt) and self.stop(attempt).ok:
+                    self.store.move(
+                        attempt,
+                        launch=st.NOT_STARTED,
+                        result={"status": "not_started", "reason": "connection"},
+                        detail="the connection dropped before the script was sent",
+                        released=True,
+                        release_error="",
+                    )
+                    return
                 self.store.move(
                     attempt,
                     launch=st.LAUNCH_UNKNOWN,
@@ -832,11 +883,33 @@ class Colab(Backend):
         while not self.collect(attempt):
             if attempt.result:
                 return  # the script ended; only its files are missing
+            if dropped:
+                say("the connection to Colab dropped, but your script started. Waiting for its result")
+                dropped = False
             if finish_by is None or time.monotonic() >= finish_by:
                 self.store.move(attempt, launch=st.LOST, detail="the outcome could not be recovered")
                 return
             if self.cancel.wait(self.poll):
                 return
+
+    def never_started(self, attempt: Attempt) -> bool:
+        """True only if the VM itself says gpux's folder is not there.
+
+        The wrapper makes that folder before anything else, so without it the
+        script cannot have started. A failed lookup proves nothing. Looking
+        twice, some seconds apart, allows for a wrapper that was just arriving.
+        """
+        work = remote.FOLDERS["colab"][0].format(id=attempt.attempt_id).strip("/")
+        top = str(Path(work).parents[1])
+        for look in range(2):
+            if look and self.cancel.wait(self.poll):
+                return False
+            if self.colab("ls", "-s", attempt.name, top).code != 0:
+                return False
+            reply = self.colab("ls", "-s", attempt.name, work)
+            if reply.code != 1 or f"File or directory not found: {work}" not in reply.out:
+                return False
+        return True
 
     def _fetch(self, attempt: Attempt, name: str) -> bool:
         publish = remote.FOLDERS["colab"][1].format(id=attempt.attempt_id)
@@ -898,18 +971,21 @@ class Colab(Backend):
             return Proof(False, "it no longer exists", gone=True)
         return Proof(True, "endpoint matches")
 
-    def release(self, attempt: Attempt) -> Proof:
+    def stop(self, attempt: Attempt) -> Proof:
+        """Stop the VM if it is provably ours, and confirm that it is gone."""
         proof = self.verify(attempt)
-        if proof.ok:
-            reply = self.colab("stop", "-s", attempt.endpoint)
-            try:
-                proof = (
-                    Proof(True, "stopped")
-                    if attempt.endpoint not in self.sessions()
-                    else Proof(False, f"Colab did not stop it ({tail(reply.out)})")
-                )
-            except ServiceProblem as e:
-                proof = Proof(False, f"could not confirm that it stopped ({e})")
+        if not proof.ok:
+            return proof
+        reply = self.colab("stop", "-s", attempt.endpoint)
+        try:
+            if attempt.endpoint not in self.sessions():
+                return Proof(True, "stopped")
+        except ServiceProblem as e:
+            return Proof(False, f"could not confirm that it stopped ({e})")
+        return Proof(False, f"Colab did not stop it ({tail(reply.out)})")
+
+    def release(self, attempt: Attempt) -> Proof:
+        proof = self.stop(attempt)
         if proof.ok or proof.gone:
             self.close(attempt, "it was removed before its result was collected")
         else:

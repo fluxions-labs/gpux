@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import os
+import select
 import sys
 import threading
 import time
@@ -13,8 +15,11 @@ from pathlib import Path
 
 from . import remote, report
 from . import store as st
-from .backends import BACKENDS, PROVIDER_EXTRA, Backend, ServiceProblem
+from .backends import BACKENDS, PROVIDER_EXTRA, Backend, ServiceProblem, seconds_setting
 from .store import Attempt, Store
+
+
+DROP_RETRIES = 2  # extra tries after a connection that dropped before the script
 
 
 @dataclass
@@ -100,6 +105,71 @@ def execute(backend: Backend, attempt: Attempt, payload: str, say, log) -> None:
         raise
 
 
+def submit_job(backend: Backend, job: Job, run_id: str, run_dir: Path, say, log, note=lambda attempt: None) -> Attempt:
+    """One job on one service, trying again if the connection drops too early.
+
+    Each new try needs proof that the last one never started and that its VM
+    is gone, so the script still runs at most once.
+    """
+    for tries in range(1 + DROP_RETRIES):
+        if tries:
+            problem = why_not(backend, job)
+            if problem:
+                say(f"not trying again: {problem}")
+                break
+            say(f"your script had not started, so trying again on a new machine ({tries} of {DROP_RETRIES})")
+        attempt, payload = make_attempt(backend, job, run_id, run_dir)
+        note(attempt)
+        execute(backend, attempt, payload, say, log)
+        if not attempt.connection_dropped or backend.cancel.is_set():
+            break
+    return attempt
+
+
+class Offer:
+    """While Kaggle queues, lets someone at the keyboard switch to Colab.
+
+    It never decides alone: without a "y" the job keeps its place in the queue.
+    """
+
+    def __init__(self, colab: Backend, job: Job):
+        self.colab, self.job, self.cancel = colab, job, colab.cancel
+        self.after = seconds_setting("GPUX_OFFER_AFTER", 120)
+        self.asked = self.closed = False
+
+    @staticmethod
+    def possible() -> bool:
+        """Is this a terminal, with gpux in the foreground?"""
+        try:
+            fd = sys.stdin.fileno()
+            return os.isatty(fd) and sys.stderr.isatty() and os.tcgetpgrp(fd) == os.getpgrp()
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def accepted(self, waited: float, wait: float) -> bool:
+        """Wait up to `wait` seconds. True once the user has said yes."""
+        if not self.asked and not self.closed and waited >= self.after and self.possible():
+            if why_not(self.colab, self.job):
+                self.closed = True
+            else:
+                import termios
+
+                termios.tcflush(sys.stdin, termios.TCIFLUSH)  # ignore earlier key presses
+                say(f"Kaggle is busy. Colab may be quicker, {self.colab.cost()}")
+                say("type y and Enter to cancel on Kaggle and use Colab, or just keep waiting")
+                self.asked = True
+        until = time.monotonic() + wait
+        while (left := until - time.monotonic()) > 0 and not self.cancel.is_set():
+            if not self.asked or self.closed or not self.possible():
+                self.cancel.wait(left)
+            elif select.select([sys.stdin], [], [], min(left, 0.5))[0]:
+                line = os.read(sys.stdin.fileno(), 1000).decode(errors="replace")
+                if line.strip().lower() in ("y", "yes"):
+                    return True
+                self.closed = not line  # end of input: stop listening
+        return False
+
+
 def run_job(store: Store, job: Job, services: list[str], run_id: str, run_dir: Path, cancel: threading.Event):
     """Try the services in order. Returns the last attempt, or None.
 
@@ -120,8 +190,9 @@ def run_job(store: Store, job: Job, services: list[str], run_id: str, run_dir: P
             say(f"using Colab, {backend.cost()}")
         else:
             say(f"using {backend.label}")
-        attempt, payload = make_attempt(backend, job, run_id, run_dir)
-        execute(backend, attempt, payload, say, log)
+        if name == "kaggle" and "colab" in services[services.index(name) + 1 :]:
+            backend.offer = Offer(BACKENDS["colab"](store, cancel), job)
+        attempt = submit_job(backend, job, run_id, run_dir, say, log)
         if not attempt.may_retry:
             break
         say(f"{backend.label} did not start the job: {attempt.detail}")
@@ -245,11 +316,10 @@ class Race:
                     return
                 units = f", {backend.cost()}" if name == "colab" and job.need_gpu else ""
                 say(f"{tag}{units}")
-                attempt, payload = make_attempt(backend, job, self.run_id, self.run_dir)
-                self.attempts[job.label] = attempt
-                execute(backend, attempt, payload,
-                        lambda t, tag=tag: say(f"[{tag}] {t}"),
-                        lambda t, tag=tag: log(f"[{tag}] {t}"))
+                attempt = submit_job(backend, job, self.run_id, self.run_dir,
+                                     lambda t, tag=tag: say(f"[{tag}] {t}"),
+                                     lambda t, tag=tag: log(f"[{tag}] {t}"),
+                                     lambda a, label=job.label: self.attempts.__setitem__(label, a))
                 say(f"[{tag}] {report.describe(attempt)}")
                 if attempt.may_retry:
                     say(f"{backend.label} is leaving the race")

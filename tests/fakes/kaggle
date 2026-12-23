@@ -135,6 +135,7 @@ elif args[:2] == ["kernels", "delete"]:
         http(500, "Oops", "DeleteKernel")
     with state("kaggle") as data:
         find(data, args[2], "DeleteKernel")
-        del data[args[2]]
+        if not scenario("delete_ignored"):
+            del data[args[2]]
 else:
     fail(f"fake kaggle: unexpected {args}", 2)

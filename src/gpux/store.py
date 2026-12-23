@@ -107,6 +107,11 @@ class Attempt:
         return self.submit == REJECTED or self.launch == NOT_STARTED
 
     @property
+    def connection_dropped(self) -> bool:
+        """True if only a lost connection kept the script from starting."""
+        return self.launch == NOT_STARTED and (self.result or {}).get("reason") == "connection"
+
+    @property
     def settled(self) -> bool:
         """True if there is nothing more to learn about this attempt."""
         return self.may_retry or self.launch == FINISHED

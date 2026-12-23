@@ -45,9 +45,9 @@ def test_unidentified_vm_is_shown_but_never_stopped(world):
     assert not world.calls("stop") and len(world.remote_state("colab")) == 2
 
 
-@pytest.mark.parametrize("mode", ["dropped_before_start", "silent"])
+@pytest.mark.parametrize("mode", ["dropped_before_start", "hangs_before_start", "silent"])
 def test_unconfirmed_launch_is_never_repeated(world, mode):
-    world.scenario(exec=mode)
+    world.scenario(exec=mode, ls_fails=True)
     a = world.run("colab")
     assert a.launch == st.LAUNCH_UNKNOWN and not a.may_retry
     assert len(world.remote_state("colab")) == 1, "it may be working, so leave the VM up"

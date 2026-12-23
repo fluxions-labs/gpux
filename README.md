@@ -50,13 +50,13 @@ Large files in the current folder, such as downloaded datasets, are packed too, 
 
 - **Where it runs:** both services give free GPUs. gpux tries Kaggle first, because its 30 free hours a week are clearly counted, then Colab. Free Colab accounts get a T4 when one is available. If your account has compute units, a run may use some; gpux says so before it starts. Choose with `--on kaggle` or `--on colab`.
 - **Two services are not one big GPU.** A race runs separate jobs side by side. One training run does not get faster.
-- **Kaggle can queue.** After 20 minutes gpux stops waiting and leaves the job pending; `gpux check` collects it later. Change this with `--queue-limit`.
+- **Kaggle can queue.** After 2 minutes gpux offers to cancel there and use Colab instead: type `y` and Enter, or just keep waiting. (It asks only if you did not choose a service with `--on`, and only in a terminal.) After 20 minutes gpux stops waiting and leaves the job pending; `gpux check` collects it later. Change this with `--queue-limit`.
 - **`--time-limit` counts only your script,** not queueing or setup. The default is 30m, the most is 6h.
 - **Never put secrets in `--env` or in your script.** Kaggle saves both in the notebook, and Colab's tool saves them in `~/.config/colab-cli/history/`. Use `--env` for settings such as `SEED=1`.
 
 ## Why gpux sometimes refuses to retry
 
-If a reply gets lost, the job may already be running. Sending it again could run it twice, so gpux moves a job to the other service only when it is **certain** the first one did not start it. Otherwise it says so, and `gpux check` looks again. `check` never starts or stops anything.
+If a reply gets lost, the job may already be running. Sending it again could run it twice, so gpux moves a job to the other service only when it is **certain** the first one did not start it. The same rule applies when the connection to Colab drops: gpux asks the machine whether your script ever arrived, stops that machine, and only then tries again, at most twice. Otherwise it says so, and `gpux check` looks again. `check` never starts or stops anything.
 
 The same goes for files. If your script ended but its files could not be downloaded, gpux keeps the machine or notebook, and `gpux check` tries again. On Colab the VM may use compute units until you run `gpux clean`.
 

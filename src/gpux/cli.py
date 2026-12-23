@@ -165,7 +165,8 @@ def make_job(parser: argparse.ArgumentParser, args: argparse.Namespace, extra: l
 
 def queue_labels(scripts: list[str]) -> list[str]:
     """File names, with a #2, #3 suffix when the same name appears twice."""
-    labels, seen = [], {}
+    labels: list[str] = []
+    seen: dict[str, int] = {}
     for script in scripts:
         name = Path(script).name
         seen[name] = seen.get(name, 0) + 1
@@ -241,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
         jobs = [make_job(parser, args, extra, script) for script in args.scripts]
         if len(jobs) == 1:
             return scheduler.run(store, jobs[0], services)
-        for job, label in zip(jobs, queue_labels(args.scripts)):
+        for job, label in zip(jobs, queue_labels(args.scripts), strict=True):
             job.label = label
         return scheduler.race(store, jobs, services, kind="queue")
     except ServiceProblem as e:

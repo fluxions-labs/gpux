@@ -51,8 +51,9 @@ def test_vary_is_the_same_as_positional(world, race):
 @pytest.mark.parametrize("down", [{"push": "403"}, {"new": "412"}, {"kaggle_signed_out": True}, {"colab_signed_out": True}])
 def test_one_service_down_and_the_other_finishes(world, race, down):
     world.scenario(**down)
-    code, out, _ = race("lr=0.1,0.2,0.3")
-    assert code == 0 and len(rows(out)) == 3
+    code, out, err = race("lr=0.1,0.2,0.3")
+    assert code == 0, out + err
+    assert len(rows(out)) == 3
     done = [a.label for a in world.store.all() if a.launch == st.FINISHED]
     assert sorted(done) == ["lr=0.1", "lr=0.2", "lr=0.3"]
 

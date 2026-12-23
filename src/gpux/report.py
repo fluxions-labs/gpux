@@ -18,7 +18,7 @@ def exit_code(attempt: Attempt | None) -> int:
     if attempt is None or attempt.may_retry or attempt.launch == st.SETUP_FAILED:
         return NEVER_STARTED
     if attempt.launch == st.FINISHED:
-        return int(attempt.result["exit_code"])
+        return int(attempt.outcome["exit_code"])
     return UNRESOLVED
 
 
@@ -33,7 +33,7 @@ def duration(seconds: float) -> str:
 def describe(attempt: Attempt) -> str:
     """One line on where an attempt stands."""
     if attempt.launch == st.FINISHED:
-        r = attempt.result
+        r = attempt.outcome
         if r["timed_out"]:
             return "stopped at the time limit"
         return "finished" if r["exit_code"] == 0 else f"script exited with code {r['exit_code']}"
@@ -89,7 +89,6 @@ def tip(result: dict, service: str, run_id: str = "") -> str:
 
 
 def card(attempt: Attempt, label: str) -> str:
-    r = attempt.result
     folder = Path(attempt.run_dir) / attempt.service / attempt.attempt_id
     if attempt.launch == st.SETUP_FAILED:
         rows = [
@@ -98,6 +97,7 @@ def card(attempt: Attempt, label: str) -> str:
                     f"pip install {' '.join(attempt.pip)}"),
         ]
         return "\n".join(f"  {name:<8}{text}" for name, text in rows)
+    r = attempt.outcome
     rows = [("Result", describe(attempt)), ("Ran on", label), ("Time", duration(r["seconds"]))]
     if attempt.resumed_from:
         rows.insert(1, ("From", f"run {attempt.resumed_from}"))
@@ -126,16 +126,16 @@ def _best(name: str, values: dict[int, float]) -> int | None:
     if len(values) < 2:
         return None
     if any(w in name.lower() for w in ("loss", "error", "err", "mse", "mae")):
-        return min(values, key=values.get)
+        return min(values, key=lambda row: values[row])
     if any(w in name.lower() for w in ("acc", "f1", "auc", "score", "reward")):
-        return max(values, key=values.get)
+        return max(values, key=lambda row: values[row])
     return None
 
 
 def overlap(attempts: list[Attempt]) -> float:
     """Seconds during which scripts were running on two services at once."""
     spans = [
-        (a.service, a.result["started_at"], a.result["started_at"] + a.result["seconds"])
+        (a.service, a.outcome["started_at"], a.outcome["started_at"] + a.outcome["seconds"])
         for a in attempts
         if a.launch == st.FINISHED
     ]
@@ -152,14 +152,14 @@ def race_table(results: list[tuple[str, Attempt | None]], kind: str = "race",
     """One row per job. Only a race marks the best value: in a queue the
     scripts differ, so a metric with the same name means different things."""
     finished = [a for _, a in results if a and a.launch == st.FINISHED]
-    metrics = list(dict.fromkeys(m for a in finished for m in a.result["metrics"]))
+    metrics = list(dict.fromkeys(m for a in finished for m in a.outcome["metrics"]))
     rows = [["Job", "Ran on", "Time", *metrics, "Result"]]
     for label, a in results:
         if a is None:
             rows.append([label, "-", "-", *("-" for _ in metrics), "not started"])
         elif a.launch == st.FINISHED:
-            rows.append([label, a.service.capitalize(), duration(a.result["seconds"]),
-                         *(a.result["metrics"].get(m, "-") for m in metrics), describe(a)])
+            rows.append([label, a.service.capitalize(), duration(a.outcome["seconds"]),
+                         *(a.outcome["metrics"].get(m, "-") for m in metrics), describe(a)])
         else:
             rows.append([label, a.service.capitalize(), "-", *("-" for _ in metrics), describe(a)])
     for column, name in enumerate(metrics, start=3):
@@ -173,13 +173,13 @@ def race_table(results: list[tuple[str, Attempt | None]], kind: str = "race",
                 value = float(row[column])
             except ValueError:
                 continue
-            if value == value:  # skip NaN
+            if not math.isnan(value):
                 values[i] = value
         best = _best(name, values)
         if best is not None:
             rows[best][column] += " *"
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-    lines = ["  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+    lines = ["  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip() for r in rows]
     lines.insert(1, "  ".join("-" * w for w in widths))
     if any(" *" in c for r in rows for c in r):
         lines.append("* best")
@@ -219,7 +219,7 @@ def seed_summary(results: list[tuple[str, Attempt | None]], metrics: list[str],
                 if a is None or exit_code(a) != 0:
                     continue
                 try:
-                    value = float(a.result["metrics"].get(metric, "nan"))
+                    value = float(a.outcome["metrics"].get(metric, "nan"))
                 except ValueError:
                     continue
                 if math.isfinite(value):
@@ -239,6 +239,6 @@ def seed_summary(results: list[tuple[str, Attempt | None]], metrics: list[str],
         if best is not None:
             rows[best][column] += " *"
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-    lines = ["  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+    lines = ["  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip() for r in rows]
     lines.insert(1, "  ".join("-" * w for w in widths))
     return lines

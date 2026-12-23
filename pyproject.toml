@@ -1,17 +1,25 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpux"
-version = "0.2.0"
-description = "Run Python scripts on your own Colab and Kaggle GPUs from the terminal"
+version = "1.0.0"
+description = "Run any Python script on a free GPU with one command"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["gpu", "colab", "kaggle", "cli", "machine-learning"]
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-xdist>=3"]
+dev = ["pytest>=8", "pytest-xdist>=3", "ruff==0.17.*", "mypy>=1.18"]
+
+[project.urls]
+Homepage = "https://github.com/mrinalchaturvedi27/gpux"
+Issues = "https://github.com/mrinalchaturvedi27/gpux/issues"
+Changelog = "https://github.com/mrinalchaturvedi27/gpux/blob/main/CHANGELOG.md"
 
 [project.scripts]
 gpux = "gpux.cli:main"
@@ -22,3 +30,23 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = [
+    "B904",  # errors are re-raised as plain messages for the user
+    "E501",  # a few long lines read better unbroken
+    "E741",  # `l` for a line
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/fakes/*" = ["E401", "E402", "F403", "F405"]
+"tests/test_preflight.py" = ["B017"]
+
+[tool.mypy]
+files = ["src/gpux"]
+python_version = "3.10"

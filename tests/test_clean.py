@@ -1,7 +1,6 @@
 import pytest
 
 from gpux import cli
-from gpux import store as st
 
 
 @pytest.fixture
@@ -33,7 +32,7 @@ def test_lists_exact_resources_and_no_means_no(world, answer, capsys):
 
 
 def test_removes_only_gpux_resources(world, answer, capsys):
-    a = world.run("kaggle")
+    world.run("kaggle")
     world.scenario(exec="dropped_before_start", ls_fails=True)
     world.run("colab")
     books = world.remote_state("kaggle")

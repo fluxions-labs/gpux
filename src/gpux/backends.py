@@ -24,9 +24,10 @@ import tempfile
 import threading
 import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any
 
 from . import remote
 from . import store as st
@@ -134,12 +135,14 @@ class LineReader:
 
     def __init__(self, proc: subprocess.Popen):
         self.proc = proc
+        assert proc.stdout is not None  # always started with a pipe
+        self.stdout = proc.stdout
         self.lines: queue.Queue[str | None] = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self) -> None:
         try:
-            for line in self.proc.stdout:
+            for line in self.stdout:
                 self.lines.put(line.rstrip("\n"))
         except ValueError:
             pass
@@ -257,11 +260,33 @@ class Backend:
         return Proof(True, "same account")
 
     # Provided by each service
-    def account(self) -> str: ...
-    def run(self, attempt: Attempt, payload: str, say: Say, log: Say) -> None: ...
-    def check(self, attempt: Attempt, say: Say) -> None: ...
-    def verify(self, attempt: Attempt) -> Proof: ...
-    def release(self, attempt: Attempt) -> Proof: ...
+    def account(self) -> str:
+        raise NotImplementedError
+
+    def run(self, attempt: Attempt, payload: str, say: Say, log: Say) -> None:
+        raise NotImplementedError
+
+    def check(self, attempt: Attempt, say: Say) -> None:
+        raise NotImplementedError
+
+    def verify(self, attempt: Attempt) -> Proof:
+        raise NotImplementedError
+
+    def release(self, attempt: Attempt) -> Proof:
+        raise NotImplementedError
+
+    # Kaggle only
+    offer: Any = None  # set by the scheduler when the user could switch to Colab
+
+    def quota(self) -> dict:
+        raise NotImplementedError
+
+    # Colab only
+    def cost(self) -> str:
+        raise NotImplementedError
+
+    def unexplained(self, attempt: Attempt) -> list[str]:
+        raise NotImplementedError
 
 
 # --------------------------------------------------------------------------- #
@@ -299,7 +324,6 @@ def classify_push(reply: Reply) -> tuple[str, dict]:
 class Kaggle(Backend):
     name = "kaggle"
     label = "Kaggle"
-    offer = None  # set by the scheduler when the user could switch to Colab
 
     def account(self) -> str:
         # `config view` answers from a cache; `quota` proves the sign-in works.
@@ -363,7 +387,7 @@ class Kaggle(Backend):
         if state == st.UNKNOWN:
             self.reconcile(attempt)
 
-    def _pull(self, notebook: str, version: int) -> tuple[dict, str] | Reply:
+    def _pull(self, notebook: str, version: int | None) -> tuple[dict, str] | Reply:
         """(metadata, source) of one version, or the CLI's reply on failure."""
         with tempfile.TemporaryDirectory(prefix="gpux-") as folder:
             reply = self.tool.run("kernels", "pull", f"{notebook}/{version}", "-m", "-p", folder)
@@ -421,7 +445,7 @@ class Kaggle(Backend):
 
     # ---- following ----
 
-    def status(self, notebook: str, version: int) -> str | None:
+    def status(self, notebook: str, version: int | None) -> str | None:
         found = STATUS.search(self.tool.run("kernels", "status", f"{notebook}/{version}").out)
         return found.group(1) if found else None
 
@@ -500,7 +524,7 @@ class Kaggle(Backend):
             time.sleep(self.poll * tries / 4)
         return False
 
-    def _show(self, feed: "KaggleFeed", attempt: Attempt, wait: float) -> None:
+    def _show(self, feed: KaggleFeed, attempt: Attempt, wait: float) -> None:
         feed.pump(wait)
         if feed.started and attempt.launch == st.QUEUED:
             self.store.move(attempt, launch=st.STARTED)

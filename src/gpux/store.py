@@ -19,9 +19,10 @@ import os
 import secrets
 import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 # submit states
 PREPARED = "prepared"
@@ -106,6 +107,13 @@ class Attempt:
     release_error: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+
+    @property
+    def outcome(self) -> dict[str, Any]:
+        """The result, for code that has already checked there is one."""
+        if self.result is None:
+            raise ValueError(f"attempt {self.attempt_id} has no result yet")
+        return self.result
 
     @property
     def may_retry(self) -> bool:

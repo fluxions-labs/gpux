@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from gpux import cli, remote
-from gpux import store as st
 
 COUNT = """
 import argparse, os

@@ -22,7 +22,6 @@ from . import store as st
 from .backends import BACKENDS, Backend, Colab, Kaggle, ServiceProblem, kaggle_budget, seconds_setting
 from .store import Attempt, Store
 
-
 DROP_RETRIES = 2  # extra tries after a connection that dropped before the script
 KAGGLE_RESERVE = 3 * 3600  # keep this much of Kaggle's week for later, if Colab can take the job
 
@@ -153,7 +152,7 @@ class Snapshot:
     colab_units: float | None = None
 
     @classmethod
-    def take(cls, store: Store, services: list[str]) -> "Snapshot":
+    def take(cls, store: Store, services: list[str]) -> Snapshot:
         def quiet(work):
             try:
                 return work()
@@ -561,7 +560,7 @@ def checkpoint_of(store: Store, run_id: str, label: str, incomplete: bool) -> tu
         return "", "", f"unfinished ({report.describe(a)}). Finish or clean it first: gpux check {run_id}"
     if a.launch != st.FINISHED:
         return "", "", report.describe(a)
-    r = a.result
+    r = a.outcome
     if r.get("download_failed"):
         return "", "", "its files were never downloaded"
     if r["exit_code"] not in (0, remote.TIME_LIMIT_CODE):

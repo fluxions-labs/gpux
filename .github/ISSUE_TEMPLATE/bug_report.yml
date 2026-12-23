@@ -1,0 +1,36 @@
+name: Bug report
+description: Something went wrong or did not behave as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove anything private (emails, tokens, notebook links) before pasting output.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command and its output
+      description: The whole output, including the report card.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: service
+    attributes:
+      label: Which service?
+      options: [Colab, Kaggle, Both, Neither or not sure]
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `gpux --version`, `colab version`, `kaggle --version` and `python3 --version`, plus your OS.
+      render: text
+    validations:
+      required: true

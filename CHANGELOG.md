@@ -1,0 +1,22 @@
+# Changelog
+
+## 1.0.0
+
+- `gpux setup` offers to install the Colab and Kaggle command-line tools, so gpux itself is the only thing to install by hand.
+- Ctrl-C now stops the Colab machine on Python 3.10 to 3.12 too. Before, gpux could exit and leave it running.
+- Released under the MIT license.
+- Lint, type checks, tests and the build run on every push.
+
+## 0.2.0
+
+- `gpux a.py b.py c.py` runs several scripts as a queue over both services.
+- `gpux race ... --seeds N` repeats every job over seeds and shows the mean of the seeds that succeeded.
+- Every run opens with how much Kaggle time is left. When a job would leave Kaggle under 3 hours and Colab is available, Colab goes first.
+- `gpux resume <run-id>` continues a finished run from the files it saved: about 7 MB of them on Colab, 700 KB on Kaggle.
+- `--pip` installs packages before the script starts, with its own time. A missing module is named in the report card.
+- `--local` checks a script on your own computer first.
+
+## 0.1.0
+
+- Run a script on Colab or Kaggle, race several values of a setting on both, and see how the GPU was used.
+- `setup`, `quota`, `check` and `clean`.

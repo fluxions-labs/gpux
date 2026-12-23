@@ -36,6 +36,7 @@ class Job:
     label: str = ""
     inputs: dict[str, bytes] = field(default_factory=dict)  # files from the run being continued
     resumed_from: str = ""
+    pip: list[str] = field(default_factory=list)
 
 
 def say(text: str) -> None:
@@ -63,6 +64,7 @@ def make_attempt(backend: Backend, job: Job, run_id: str, run_dir: Path) -> tupl
         time_limit=job.time_limit,
         need_gpu=job.need_gpu,
         inputs=job.inputs,
+        pip=job.pip,
     )
     attempt = Attempt(
         attempt_id=attempt_id,
@@ -74,6 +76,7 @@ def make_attempt(backend: Backend, job: Job, run_id: str, run_dir: Path) -> tupl
         run_dir=str(run_dir),
         label=job.label,
         resumed_from=job.resumed_from,
+        pip=job.pip,
         need_gpu=job.need_gpu,
         time_limit=job.time_limit,
         queue_limit=job.queue_limit,
@@ -93,7 +96,7 @@ def write_manifest(run_dir: Path, kind: str, services: list[str], jobs: list[Job
         "gpux": __import__("gpux").__version__,
         "kind": kind,
         "services": services,
-        "pip": [],
+        "pip": jobs[0].pip,
         "resumed_from": jobs[0].resumed_from,
         "jobs": [
             {
@@ -355,7 +358,7 @@ def run(store: Store, job: Job, services: list[str]) -> int:
     attempt = done[0]
     if attempt is None:
         say("no service could take this job. Run `gpux setup` for details")
-    elif attempt.launch == st.FINISHED:
+    elif attempt.launch in (st.FINISHED, st.SETUP_FAILED):
         say("report card")
         print(report.card(attempt, BACKENDS[attempt.service].label), file=sys.stderr)
         if attempt.release_error:
@@ -449,7 +452,7 @@ class Race:
                     say(f"{backend.label} is leaving the race")
                     give_back = job
                     return
-                if attempt.launch not in (st.FINISHED, st.LOST):
+                if attempt.launch not in (st.FINISHED, st.LOST, st.SETUP_FAILED):
                     say(f"{backend.label} takes no more jobs until this one is settled")
                     return
             except BaseException as e:
@@ -540,7 +543,8 @@ def checkpoint_of(store: Store, run_id: str, label: str) -> tuple[dict[str, byte
     return inputs, ""
 
 
-def plan_resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None):
+def plan_resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None,
+                pip: list[str] | None = None):
     """Everything needed to run the jobs again, checked before any service is
     contacted. Raises CannotResume with the full list of reasons."""
     run_dir = Path.cwd() / "runs" / run_id
@@ -559,20 +563,21 @@ def plan_resume(store: Store, run_id: str, services: list[str] | None, time_limi
         jobs.append(Job(
             script=j["script"], source=j["source"], args=j["args"], env=j["env"], need_gpu=j["need_gpu"],
             time_limit=time_limit or j["time_limit"], queue_limit=j["queue_limit"], label=j["label"],
-            inputs=inputs, resumed_from=run_id,
+            inputs=inputs, resumed_from=run_id, pip=list(dict.fromkeys([*data.get("pip", []), *(pip or [])])),
         ))
     if problems:
         raise CannotResume("cannot continue run " + run_id + ":\n  " + "\n  ".join(problems))
     return data["kind"], services or data["services"], jobs
 
 
-def resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None) -> int:
+def resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None,
+           pip: list[str] | None = None) -> int:
     """Run the same jobs again, each starting with the files it saved."""
     try:
         with store.lock_run(run_id) as free:
             if not free:
                 raise CannotResume(f"another gpux is working on run {run_id}")
-            kind, services, jobs = plan_resume(store, run_id, services, time_limit)
+            kind, services, jobs = plan_resume(store, run_id, services, time_limit, pip)
     except CannotResume as e:
         say(str(e))
         return 1
@@ -611,7 +616,7 @@ def check(store: Store, run_id: str | None) -> int:
                     label += f" (continues {attempt.resumed_from})"
                 state = report.describe(attempt) if free else "another gpux is working on it"
                 print(f"  {label}: {state}")
-                if free and attempt.launch == st.FINISHED:
+                if free and attempt.launch in (st.FINISHED, st.SETUP_FAILED):
                     print(report.card(attempt, BACKENDS[attempt.service].label))
                 elif attempt.url and not attempt.settled:
                     print(f"  {attempt.url}")

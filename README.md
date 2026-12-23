@@ -50,7 +50,9 @@ Your script needs no changes. A few things help:
 | `print("GPUX_METRIC accuracy=0.97")` | Shown in the report card and compared in a race |
 | Read arguments with `argparse` | Pass them after `--`, as in `gpux train.py -- --epochs 5` |
 
-It must be a single file. PyTorch, NumPy, pandas and scikit-learn are already installed on both services.
+It must be a single file. PyTorch, NumPy, pandas and scikit-learn are already installed on both services. For anything else, `--pip timm` installs it there before your script starts; the install has its own 10 minutes and does not count against `--time-limit`. If a script dies with `No module named`, the report card names the `--pip` to add. gpux also warns before sending when a script imports something it does not expect to find there.
+
+`gpux train.py --local` runs the script on your own computer for up to a minute, without a GPU, to catch typos and wrong paths before any GPU time is spent.
 
 Large files in the current folder, such as downloaded datasets, are packed too, smallest first, up to 500 MB on Colab and 2 GB on Kaggle. Download datasets to `/tmp` to leave them out.
 

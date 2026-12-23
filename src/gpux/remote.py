@@ -17,11 +17,13 @@ import json
 import zipfile
 from typing import Any
 
+SETUP = "GPUX_SETUP"  # installing packages; the script has not started
 STARTED = "GPUX_STARTED"
 NOT_STARTED = "GPUX_NOT_STARTED"
 RESULT = "GPUX_RESULT"
 
 TIME_LIMIT_CODE = 124
+SETUP_LIMIT = 600  # seconds allowed for pip, before the script's own clock starts
 
 # Where the wrapper works, and where it leaves outputs.zip and result.json.
 FOLDERS = {
@@ -52,6 +54,8 @@ def build(
     package_limit: float = 300,
     max_output_bytes: int | None = None,
     inputs: dict[str, bytes] | None = None,
+    pip: list[str] | None = None,
+    setup_limit: float = SETUP_LIMIT,
 ) -> str:
     """`inputs` maps a relative path to its content; the wrapper writes them
     into the script's folder before it starts."""
@@ -69,6 +73,8 @@ def build(
         "kill_grace": kill_grace,
         "package_limit": package_limit,
         "max_output_bytes": max_output_bytes or MAX_OUTPUT_BYTES[service],
+        "pip": pip or [],
+        "setup_limit": setup_limit,
     }
     encoded = base64.b64encode(json.dumps(config).encode()).decode()
     return (
@@ -122,7 +128,7 @@ def gpux_main(config, inputs):
     work, publish = config["work"], config["publish"]
     out_dir = os.path.join(work, "out")
 
-    seen = {"tail": "", "oom": False, "newline": True}
+    seen = {"tail": "", "oom": False, "newline": True, "missing": ""}
 
     def emit(marker, data):
         data = dict(data, attempt=attempt)
@@ -171,6 +177,40 @@ def gpux_main(config, inputs):
         write_json("result.json", report)
         emit("GPUX_NOT_STARTED", report)
         return
+
+    # ---- install packages, before the clock starts ----
+    if config["pip"]:
+        emit("GPUX_SETUP", {"pip": config["pip"]})
+        command = [sys.executable, "-m", "pip", "install", "-q", "--"] + config["pip"]
+        if "GPUX_FAKE_PIP" in os.environ:  # tests only: imitate pip
+            command = [sys.executable, "-c", FAKE_PIP, os.environ["GPUX_FAKE_PIP"]]
+        lines = []
+        failed = ""
+        try:
+            pip = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            timer = threading.Timer(config["setup_limit"], pip.kill)
+            timer.start()
+            for line in pip.stdout:
+                print(line, end="", flush=True)
+                seen["newline"] = line.endswith("\n")
+                lines.append(line.rstrip("\n"))
+            pip.wait()
+            if timer.is_alive():
+                timer.cancel()
+            else:
+                failed = "pip did not finish within %d seconds" % config["setup_limit"]
+            if not failed and pip.returncode != 0:
+                failed = "\n".join(lines[-3:]) or "pip exited with code %d" % pip.returncode
+        except OSError as e:
+            failed = "could not run pip: %s" % e
+        if failed:
+            report = {
+                "status": "setup_failed", "reason": "pip", "detail": failed, "pip": config["pip"],
+                "seconds": 0, "files": 0, "timed_out": False, "oom": False,
+            }
+            write_json("result.json", report)
+            emit("GPUX_RESULT", report)
+            return
 
     os.makedirs(out_dir, exist_ok=True)
     if inputs:
@@ -238,6 +278,9 @@ def gpux_main(config, inputs):
                 metrics[found.group(1)] = found.group(2)
             if "out of memory" in line.lower():
                 seen["oom"] = True
+            missing = re.search(r"No module named '([\w.]+)'", line)
+            if missing:
+                seen["missing"] = missing.group(1).split(".")[0]
 
     # ---- run the script ----
     started_at = time.time()
@@ -371,11 +414,25 @@ def gpux_main(config, inputs):
         "files": count,
         "skipped": skipped[:20],
         "complete": not skipped,
+        "missing_module": seen["missing"],
     }
     write_json("result.json", result)
     emit("GPUX_RESULT", result)
     shutil.rmtree(script_dir, ignore_errors=True)
 
+
+FAKE_PIP = """
+import sys, time
+mode = sys.argv[1]
+if mode.startswith("slow:"):
+    for i in range(int(mode[5:])):
+        print("Collecting part", i, flush=True)
+        time.sleep(1)
+elif mode == "fail":
+    print("ERROR: No matching distribution found for nosuchpkg")
+    sys.exit(1)
+print("Successfully installed", flush=True)
+"""
 
 import base64 as _b64, json as _json
 gpux_main(_json.loads(_b64.b64decode(GPUX_CONFIG)), GPUX_INPUTS)

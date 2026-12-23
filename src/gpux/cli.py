@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from . import __version__, scheduler, setup
+from . import __version__, preflight, scheduler, setup
 from .backends import ServiceProblem
 from .store import Store
 
@@ -75,6 +75,8 @@ def add_job_options(p: argparse.ArgumentParser, many: bool = False) -> None:
                    help="how long to wait in Kaggle's queue before leaving the job pending (default: 20m)")
     p.add_argument("--env", type=setting, action="append", default=[], metavar="NAME=VALUE",
                    help="ordinary settings such as SEED=1. Never secrets: Kaggle and Colab's tool both save them")
+    p.add_argument("--pip", type=preflight.requirement, action="append", default=[], metavar="PACKAGE",
+                   help="install a package there before the script starts, such as timm or timm==0.9")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -96,6 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     add_job_options(p, many=True)
+    p.add_argument("--local", action="store_true",
+                   help="run the script on this computer for up to a minute instead, as a quick check")
     p = commands.add_parser(
         "race", help="try several values of one setting, or several seeds, on both services at once",
         usage="gpux race [options] script.py [lr=0.1,0.01] [--seeds N] [-- script arguments]",
@@ -118,6 +122,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("run_id")
     p.add_argument("--on", choices=["auto", "kaggle", "colab"], help="where to run (default: as the run was)")
     p.add_argument("--time-limit", type=time_limit, metavar="TIME", help="a new time limit for the script")
+    p.add_argument("--pip", type=preflight.requirement, action="append", default=[], metavar="PACKAGE",
+                   help="install another package there, besides those of the original run")
     p = commands.add_parser("check", help="look again at unfinished runs, without starting anything")
     p.add_argument("run_id", nargs="?")
     p = commands.add_parser("clean", help="remove VMs and notebooks that gpux can prove it created")
@@ -146,9 +152,11 @@ def load_script(parser: argparse.ArgumentParser, path: str) -> str:
 
 
 def make_job(parser: argparse.ArgumentParser, args: argparse.Namespace, extra: list[str], script: str) -> scheduler.Job:
+    source = load_script(parser, script)
+    preflight.warn(source, args.pip, scheduler.say)
     return scheduler.Job(
-        script=script, source=load_script(parser, script), args=extra, env=dict(args.env),
-        need_gpu=not args.cpu, time_limit=args.time_limit, queue_limit=args.queue_limit,
+        script=script, source=source, args=extra, env=dict(args.env),
+        need_gpu=not args.cpu, time_limit=args.time_limit, queue_limit=args.queue_limit, pip=list(args.pip),
     )
 
 
@@ -183,6 +191,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.seeds and (args.sweep or args.vary) and (args.sweep or args.vary)[0] == "seed":
             parser.error("--seeds already varies --seed; vary another setting or drop --seeds")
 
+    if args.command == "run" and args.local:
+        # Nothing is sent and no state is kept, so the store is never opened.
+        if len(args.scripts) > 1:
+            parser.error("--local checks one script at a time")
+        return preflight.dry_run(make_job(parser, args, extra, args.scripts[0]), scheduler.say)
+
     store = Store()
     try:
         if args.command == "setup":
@@ -195,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
             services = None if args.on in (None, "auto") else [args.on]
             if args.on == "auto":
                 services = ["kaggle", "colab"]
-            return scheduler.resume(store, args.run_id, services, args.time_limit)
+            return scheduler.resume(store, args.run_id, services, args.time_limit, args.pip)
         if args.command == "clean":
             if args.forget and not args.run_id:
                 parser.error("--forget needs a run ID")

@@ -6,6 +6,7 @@ import math
 import re
 from pathlib import Path
 
+from . import preflight
 from . import store as st
 from .store import Attempt
 
@@ -15,7 +16,7 @@ UNRESOLVED = 123
 
 def exit_code(attempt: Attempt | None) -> int:
     """The script's own code, or gpux's when there is no result to pass on."""
-    if attempt is None or attempt.may_retry:
+    if attempt is None or attempt.may_retry or attempt.launch == st.SETUP_FAILED:
         return NEVER_STARTED
     if attempt.launch == st.FINISHED:
         return int(attempt.result["exit_code"])
@@ -37,6 +38,8 @@ def describe(attempt: Attempt) -> str:
         if r["timed_out"]:
             return "stopped at the time limit"
         return "finished" if r["exit_code"] == 0 else f"script exited with code {r['exit_code']}"
+    if attempt.launch == st.SETUP_FAILED:
+        return f"packages could not be installed ({attempt.detail})"
     if attempt.result and attempt.launch == st.STARTED:
         return f"script exited with code {attempt.result['exit_code']}, but {attempt.detail}"
     words = {
@@ -64,6 +67,9 @@ def tip(result: dict, service: str, run_id: str = "") -> str:
         if run_id:
             return f"Time ran out. If your script saves checkpoints, continue it with: gpux resume {run_id}"
         return "Time ran out. Save checkpoints as you go, or raise --time-limit."
+    if result.get("missing_module"):
+        name = result["missing_module"]
+        return f"The script needs a package the GPU did not have: add --pip {preflight.PIP_NAMES.get(name, name)}"
     if result["exit_code"] != 0 or not gpus:
         return ""
     if all(g["max_util"] < 5 for g in gpus):
@@ -86,6 +92,13 @@ def tip(result: dict, service: str, run_id: str = "") -> str:
 def card(attempt: Attempt, label: str) -> str:
     r = attempt.result
     folder = Path(attempt.run_dir) / attempt.service / attempt.attempt_id
+    if attempt.launch == st.SETUP_FAILED:
+        rows = [
+            ("Result", describe(attempt)), ("Ran on", label), ("Log", str(folder / "log.txt")),
+            ("Tip", f"pip failed. Check the package name, or try it on your computer first: "
+                    f"pip install {' '.join(attempt.pip)}"),
+        ]
+        return "\n".join(f"  {name:<8}{text}" for name, text in rows)
     rows = [("Result", describe(attempt)), ("Ran on", label), ("Time", duration(r["seconds"]))]
     if attempt.resumed_from:
         rows.insert(1, ("From", f"run {attempt.resumed_from}"))

@@ -39,6 +39,7 @@ STARTED = "started"
 LAUNCH_UNKNOWN = "launch_unknown"
 FINISHED = "finished"
 LOST = "lost"
+SETUP_FAILED = "setup_failed"  # packages could not be installed; the script never ran
 
 # Uncertain states can still move forward when evidence turns up later. Nothing
 # ever moves back to a state from which the job would be sent again.
@@ -51,13 +52,14 @@ SUBMIT_MOVES = {
 }
 LAUNCH_MOVES = {
     NOT_SENT: {QUEUED, SENDING},
-    QUEUED: {STARTED, NOT_STARTED, FINISHED, LOST},
-    SENDING: {STARTED, NOT_STARTED, FINISHED, LAUNCH_UNKNOWN},
-    LAUNCH_UNKNOWN: {STARTED, NOT_STARTED, FINISHED, LOST},
-    STARTED: {FINISHED, LOST},
-    LOST: {FINISHED, NOT_STARTED},
+    QUEUED: {STARTED, NOT_STARTED, FINISHED, LOST, SETUP_FAILED},
+    SENDING: {STARTED, NOT_STARTED, FINISHED, LAUNCH_UNKNOWN, SETUP_FAILED},
+    LAUNCH_UNKNOWN: {STARTED, NOT_STARTED, FINISHED, LOST, SETUP_FAILED},
+    STARTED: {FINISHED, LOST, SETUP_FAILED},  # Kaggle says "running" before the wrapper says anything
+    LOST: {FINISHED, NOT_STARTED, SETUP_FAILED},
     NOT_STARTED: set(),
     FINISHED: set(),
+    SETUP_FAILED: set(),
 }
 
 
@@ -80,6 +82,7 @@ class Attempt:
     run_dir: str
     label: str = ""  # for a race, the value this attempt is testing
     resumed_from: str = ""  # the run whose files this attempt started from
+    pip: list[str] = field(default_factory=list)  # packages installed before the script
     need_gpu: bool = True
     time_limit: int = 1800
     queue_limit: int = 1200
@@ -115,7 +118,7 @@ class Attempt:
     @property
     def settled(self) -> bool:
         """True if there is nothing more to learn about this attempt."""
-        return self.may_retry or self.launch == FINISHED
+        return self.may_retry or self.launch in (FINISHED, SETUP_FAILED)
 
     @property
     def unfinished(self) -> bool:

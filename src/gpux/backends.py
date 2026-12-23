@@ -215,6 +215,10 @@ class Backend:
             reason = "the machine had no GPU" if result.get("reason") == "no_gpu" else "it was not started"
             self.store.move(attempt, launch=st.NOT_STARTED, result=result, detail=reason)
             return True
+        if result.get("status") == "setup_failed":
+            detail = str(result.get("detail", "")).strip().splitlines()
+            self.store.move(attempt, launch=st.SETUP_FAILED, result=result, detail=f"pip: {detail[-1] if detail else '?'}")
+            return True
         if unpack_outputs(self.folder(attempt)) or not result.get("files"):
             self.store.move(attempt, launch=st.FINISHED, result=result, detail="")
             return True
@@ -335,7 +339,8 @@ class Kaggle(Backend):
                 "model_sources": [],
             }
             Path(folder, "kernel-metadata.json").write_text(json.dumps(meta))
-            args = ["kernels", "push", "-p", folder, "-t", str(attempt.time_limit + PROVIDER_EXTRA)]
+            budget = attempt.time_limit + PROVIDER_EXTRA + (remote.SETUP_LIMIT if attempt.pip else 0)
+            args = ["kernels", "push", "-p", folder, "-t", str(budget)]
             if attempt.need_gpu:
                 args += ["--accelerator", "NvidiaTeslaT4"]
             reply = self.tool.run(*args, timeout=seconds_setting("GPUX_PUSH_WAIT", 180))
@@ -442,6 +447,8 @@ class Kaggle(Backend):
                 if status and status not in ("QUEUED", "NEW_SCRIPT") and finish_by is None:
                     say("Kaggle machine is running")
                     finish_by = now + attempt.time_limit + self.local_extra
+                    if attempt.pip:
+                        finish_by += remote.SETUP_LIMIT
                     feed = KaggleFeed(self.tool, target, attempt.attempt_id, log, self.cancel)
                 if self.cancel.is_set():
                     self.store.move(attempt, detail="you stopped watching; Kaggle may still run it")
@@ -631,8 +638,10 @@ class KaggleFeed:
                 self._take(line)
 
     def _take(self, line: str) -> None:
-        if remote.find_marker(line, remote.STARTED, self.attempt_id):
-            self.started = True
+        if remote.find_marker(line, remote.STARTED, self.attempt_id) or remote.find_marker(
+            line, remote.SETUP, self.attempt_id
+        ):
+            self.started = True  # for display, pip's output counts too
         elif remote.find_marker(line, remote.RESULT, self.attempt_id):
             self.reported = True  # the rest is Kaggle converting the notebook
         elif self.started and not self.reported:
@@ -651,7 +660,10 @@ def script_lines(folder: Path, attempt: Attempt) -> list[str]:
         return []
     start = end = None
     for i, line in enumerate(lines):
-        if start is None and remote.find_marker(line, remote.STARTED, attempt.attempt_id):
+        if start is None and (
+            remote.find_marker(line, remote.STARTED, attempt.attempt_id)
+            or remote.find_marker(line, remote.SETUP, attempt.attempt_id)
+        ):
             start = i + 1
         if remote.find_marker(line, remote.RESULT, attempt.attempt_id):
             end = i
@@ -799,7 +811,7 @@ class Colab(Backend):
             self.store.move(attempt, launch=st.LOST, detail="you stopped it")
         # Only stop the VM once the script has ended and its files are here, or
         # its time is long over. An unclear launch might still be working.
-        if attempt.launch in (st.FINISHED, st.NOT_STARTED, st.LOST) and not attempt.released:
+        if attempt.launch in (st.FINISHED, st.NOT_STARTED, st.LOST, st.SETUP_FAILED) and not attempt.released:
             self.release(attempt)
 
     def launch(self, attempt: Attempt, payload: str, say: Say, log: Say) -> None:
@@ -813,7 +825,7 @@ class Colab(Backend):
         reader = LineReader(proc)
         launch_by = time.monotonic() + self.launch_wait
         finish_by = None
-        reported = dropped = False
+        reported = dropped = installing = False
         # After losing its connection the CLI prints an error but can hang
         # instead of exiting. An error followed by silence means it is gone.
         error_at = None
@@ -839,11 +851,15 @@ class Colab(Backend):
                     if remote.find_marker(line, remote.STARTED, attempt.attempt_id):
                         self.store.move(attempt, launch=st.STARTED)
                         finish_by = time.monotonic() + attempt.time_limit + self.local_extra
+                    elif remote.find_marker(line, remote.SETUP, attempt.attempt_id):
+                        # pip is running; the script has not started. Give it its own time.
+                        installing = True
+                        launch_by = time.monotonic() + remote.SETUP_LIMIT + self.launch_wait
                     elif remote.find_marker(line, remote.RESULT, attempt.attempt_id) or remote.find_marker(
                         line, remote.NOT_STARTED, attempt.attempt_id
                     ):
                         reported = True
-                    elif finish_by is not None:
+                    elif finish_by is not None or installing:
                         log(line)
         finally:
             if reported:

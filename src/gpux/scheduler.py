@@ -307,19 +307,23 @@ def supervise(work, cancel: threading.Event) -> bool:
     being cut off at the one moment when its outcome would be unclear.
     """
     failure: list[BaseException] = []
+    finished = threading.Event()
 
     def guarded():
         try:
             work()
         except BaseException as e:
             failure.append(e)
+        finally:
+            finished.set()
 
-    thread = threading.Thread(target=guarded, daemon=True)
-    thread.start()
+    threading.Thread(target=guarded, daemon=True).start()
     interrupted = False
-    while thread.is_alive():
+    # Not Thread.join: before Python 3.13, Ctrl-C during a join marks the
+    # thread as ended while it is still running, and the VM would be left up.
+    while not finished.is_set():
         try:
-            thread.join(0.2)
+            finished.wait(0.2)
         except KeyboardInterrupt:
             if interrupted:
                 say("quitting now. Run `gpux check` to see what was left behind")

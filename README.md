@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/demo.gif" alt="gpux trying three learning rates on a free Colab GPU and marking the best one" width="820">
+  <img src="https://raw.githubusercontent.com/mrinalchaturvedi27/gpux/main/docs/demo.gif" alt="gpux trying three learning rates on a free Colab GPU and marking the best one" width="820">
 </p>
 
 # gpux
@@ -7,7 +7,7 @@
 **Run any Python script on a free GPU with one command.**
 
 [![CI](https://github.com/mrinalchaturvedi27/gpux/actions/workflows/ci.yml/badge.svg)](https://github.com/mrinalchaturvedi27/gpux/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/mrinalchaturvedi27/gpux/blob/main/LICENSE)
 [![Try it in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mrinalchaturvedi27/gpux/blob/main/examples/try_gpux.ipynb)
 
 gpux sends your script to your own Colab and Kaggle accounts, brings the results back, and shows what the GPU actually did. The recording above is a real run on a free Colab GPU, with the waiting shortened.
@@ -15,10 +15,10 @@ gpux sends your script to your own Colab and Kaggle accounts, brings the results
 ## Install
 
 ```
-pipx install git+https://github.com/mrinalchaturvedi27/gpux && gpux setup
+pipx install gpux-cli && gpux setup
 ```
 
-`gpux setup` offers to install Colab's and Kaggle's own command-line tools and signs you in. Then:
+The package is `gpux-cli` and the command is `gpux`; the `gpux` package on PyPI is a different project. `gpux setup` offers to install Colab's and Kaggle's own command-line tools and signs you in. Then:
 
 ```
 gpux train.py
@@ -123,8 +123,8 @@ Records live in `~/.local/state/gpux/`. Results live in `runs/`, in the folder w
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers setup, tests and pull requests. The tests use stand-ins for both services, so they need no account. What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
+[CONTRIBUTING.md](https://github.com/mrinalchaturvedi27/gpux/blob/main/CONTRIBUTING.md) covers setup, tests and pull requests. The tests use stand-ins for both services, so they need no account. What changed in each version is in [CHANGELOG.md](https://github.com/mrinalchaturvedi27/gpux/blob/main/CHANGELOG.md).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/mrinalchaturvedi27/gpux/blob/main/LICENSE)

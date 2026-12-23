@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- On PyPI as `gpux-cli`: `pipx install gpux-cli`. The command is still `gpux`. If you installed 1.0.0 from GitHub, run `pipx uninstall gpux` first.
+
 ## 1.0.0
 
 - `gpux setup` offers to install the Colab and Kaggle command-line tools, so gpux itself is the only thing to install by hand.

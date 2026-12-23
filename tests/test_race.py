@@ -7,10 +7,13 @@ from gpux import store as st
 
 SCRIPT = """
 import argparse, time
-p = argparse.ArgumentParser(); p.add_argument("--lr"); p.add_argument("--n", default="0"); a = p.parse_args()
+p = argparse.ArgumentParser(); p.add_argument("--lr", default="0"); p.add_argument("--n", default="0")
+p.add_argument("--seed", type=int, default=0); a = p.parse_args()
 time.sleep(0.3)
-print("n", a.n)
-print(f"GPUX_METRIC accuracy={1 - float(a.lr)}")
+print("n", a.n, "seed", a.seed)
+print(f"GPUX_METRIC accuracy={1 - float(a.lr) - a.seed / 100}")
+if a.seed == 2 and a.lr == "0.2":
+    raise SystemExit(3)  # one seed of one setting diverges
 """
 
 
@@ -86,3 +89,43 @@ def test_bad_sweeps_are_refused_locally(world, race, argv):
     with pytest.raises(SystemExit):
         race(*argv)
     assert world.store.all() == []
+
+
+def means(out):
+    lines = out.splitlines()
+    start = next(i for i, l in enumerate(lines) if l.startswith("Mean over seeds"))
+    return {l.split()[0]: l for l in lines[start + 2 :] if l.strip() and not l.startswith("Both")}
+
+
+def test_seeds_repeat_every_setting_and_show_the_mean(world, race):
+    code, out, _ = race("lr=0.1,0.3", "--seeds", "3")
+    assert code == 0
+    labels = sorted(a.label for a in world.store.all())
+    assert labels == sorted(f"lr={lr} seed={i}" for lr in ("0.1", "0.3") for i in range(3))
+    assert "seed 2" in out
+    summary = means(out)
+    assert set(summary) == {"lr=0.1", "lr=0.3"}
+    assert "0.89 (3/3) *" in summary["lr=0.1"] and "0.69 (3/3)" in summary["lr=0.3"]
+    assert "*" not in summary["lr=0.3"]
+
+
+def test_a_failed_seed_is_left_out_of_the_mean_and_its_group_cannot_win(world, race):
+    code, out, _ = race("lr=0.2,0.3", "--seeds", "3")
+    assert code == 1  # lr=0.2 seed=2 exits 3, even though it printed a metric
+    summary = means(out)
+    assert "(2/3)" in summary["lr=0.2"] and "*" not in summary["lr=0.2"]
+    assert "(3/3)" in summary["lr=0.3"]
+    assert not any("*" in row for row in summary.values()), "one complete group alone is not a winner"
+
+
+def test_seeds_alone(world, race):
+    code, out, _ = race("--seeds", "2")
+    assert code == 0 and sorted(a.label for a in world.store.all()) == ["seed=0", "seed=1"]
+    assert "all" in means(out)
+
+
+@pytest.mark.parametrize("argv", [["--seeds", "1"], ["--seeds", "x"], ["seed=1,2", "--seeds", "2"]])
+def test_bad_seeds_are_refused_locally(world, race, argv):
+    with pytest.raises(SystemExit):
+        race(*argv)
+    assert world.store.all() == [] and not world.calls()

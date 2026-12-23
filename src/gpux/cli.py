@@ -44,6 +44,12 @@ def setting(text: str) -> tuple[str, str]:
     return name, value
 
 
+def seeds(text: str) -> int:
+    if not text.isdigit() or int(text) < 2:
+        raise argparse.ArgumentTypeError("--seeds needs a whole number of 2 or more")
+    return int(text)
+
+
 def sweep(text: str) -> tuple[str, list[str]]:
     name, equals, values = text.partition("=")
     parts = [v.strip() for v in values.split(",")]
@@ -91,9 +97,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_job_options(p, many=True)
     p = commands.add_parser(
-        "race", help="try several values of one setting, on both services at once",
-        usage="gpux race [options] script.py lr=0.1,0.01 [-- script arguments]",
+        "race", help="try several values of one setting, or several seeds, on both services at once",
+        usage="gpux race [options] script.py [lr=0.1,0.01] [--seeds N] [-- script arguments]",
         description="Each value becomes one job, passed to the script as --lr 0.1 and so on.\n"
+                    "--seeds N repeats every job with --seed 0, --seed 1, ... and shows the mean.\n"
                     'Print "GPUX_METRIC accuracy=0.97" in the script to compare results.',
         epilog="exit codes: 0 if every job succeeded, otherwise 1",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -101,6 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_job_options(p)
     p.add_argument("sweep", nargs="?", type=sweep, metavar="NAME=A,B,C", help="the values to try")
     p.add_argument("--vary", type=sweep, metavar="NAME=A,B,C", help="same as the positional form")
+    p.add_argument("--seeds", type=seeds, metavar="N", help="run each job N times, as --seed 0 to --seed N-1")
     p = commands.add_parser("check", help="look again at unfinished runs, without starting anything")
     p.add_argument("run_id", nargs="?")
     p = commands.add_parser("clean", help="remove VMs and notebooks that gpux can prove it created")
@@ -157,8 +165,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if extra and args.command not in ("run", "race"):
         parser.error("script arguments after -- only make sense with run and race")
-    if args.command == "race" and (args.sweep is None) == (args.vary is None):
-        parser.error("give one setting to vary, for example: gpux race train.py lr=0.1,0.01")
+    if args.command == "race":
+        if args.sweep is not None and args.vary is not None:
+            parser.error("give the setting to vary once, not both as a positional and with --vary")
+        if args.sweep is None and args.vary is None and args.seeds is None:
+            parser.error("give a setting to vary or --seeds, for example: gpux race train.py lr=0.1,0.01")
+        if args.seeds and (args.sweep or args.vary) and (args.sweep or args.vary)[0] == "seed":
+            parser.error("--seeds already varies --seed; vary another setting or drop --seeds")
 
     store = Store()
     try:
@@ -179,10 +192,18 @@ def main(argv: list[str] | None = None) -> int:
         services = ["kaggle", "colab"] if args.on == "auto" else [args.on]
         if args.command == "race":
             job = make_job(parser, args, extra, args.script)
-            name, values = args.sweep or args.vary
-            jobs = [
-                dataclasses.replace(job, args=[*job.args, f"--{name}", v], label=f"{name}={v}") for v in values
-            ]
+            jobs = [job]
+            if args.sweep or args.vary:
+                name, values = args.sweep or args.vary
+                jobs = [
+                    dataclasses.replace(job, args=[*job.args, f"--{name}", v], label=f"{name}={v}") for v in values
+                ]
+            if args.seeds:
+                jobs = [
+                    dataclasses.replace(j, args=[*j.args, "--seed", str(i)], label=f"{j.label} seed={i}".strip())
+                    for j in jobs
+                    for i in range(args.seeds)
+                ]
             return scheduler.race(store, jobs, services)
         jobs = [make_job(parser, args, extra, script) for script in args.scripts]
         if len(jobs) == 1:

@@ -7,6 +7,7 @@ gpux setup                         check sign-ins, fix what is missing
 gpux train.py                      run a script on a GPU
 gpux a.py b.py c.py                run several scripts, sharing both GPUs
 gpux race train.py lr=0.1,0.01     try several values on both services at once
+gpux race train.py --seeds 5       repeat a run with --seed 0..4 and see the mean
 gpux check                         look again at unfinished runs
 gpux clean                         remove what gpux left on your accounts
 ```
@@ -35,6 +36,8 @@ gpux examples/digits.py
 gpux race examples/digits.py lr=1,0.1,0.01,0.001
 gpux examples/digits.py other.py third.py
 ```
+
+`--seeds N` runs every job N times, passing `--seed 0` to `--seed N-1`, and adds the mean of each metric over the seeds that succeeded. It combines with a sweep: `gpux race train.py lr=0.1,0.01 --seeds 3` is six jobs.
 
 Several scripts form a queue: each service takes the next one as soon as it is free, and a table at the end shows how each did. Arguments after `--` go to every script.
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from pathlib import Path
 
 from . import store as st
@@ -164,7 +166,60 @@ def race_table(results: list[tuple[str, Attempt | None]], kind: str = "race") ->
     lines.insert(1, "  ".join("-" * w for w in widths))
     if any(" *" in c for r in rows for c in r):
         lines.append("* best")
+    summary = seed_summary(results, metrics)
+    if summary:
+        lines += ["", *summary]
     together = overlap(finished)
     if together >= 1:
         lines.append(f"Both services were working at the same time for {duration(together)}.")
     return "\n".join(lines)
+
+
+SEED = re.compile(r" ?\bseed=\d+")
+
+
+def seed_summary(results: list[tuple[str, Attempt | None]], metrics: list[str]) -> list[str]:
+    """Mean of each metric over the seeds of one setting.
+
+    Only seeds that succeeded count: a failing seed can print a metric just
+    before it dies. Each cell shows how many did, and only a setting whose
+    seeds all succeeded can be marked best.
+    """
+    if not metrics or not any(SEED.search(label) for label, _ in results):
+        return []
+    groups: dict[str, list[Attempt | None]] = {}
+    for label, attempt in results:
+        groups.setdefault(SEED.sub("", label) or "all seeds", []).append(attempt)
+    rows = [["Mean over seeds", *metrics]]
+    complete: dict[int, dict[str, float]] = {}
+    for name, attempts in groups.items():
+        cells = [name]
+        means = {}
+        for metric in metrics:
+            values = []
+            for a in attempts:
+                if a is None or exit_code(a) != 0:
+                    continue
+                try:
+                    value = float(a.result["metrics"].get(metric, "nan"))
+                except ValueError:
+                    continue
+                if math.isfinite(value):
+                    values.append(value)
+            if values:
+                means[metric] = sum(values) / len(values)
+                cells.append(f"{means[metric]:.4g} ({len(values)}/{len(attempts)})")
+            else:
+                cells.append(f"- (0/{len(attempts)})")
+        good = sum(a is not None and exit_code(a) == 0 for a in attempts)
+        if good == len(attempts):
+            complete[len(rows)] = means
+        rows.append(cells)
+    for column, metric in enumerate(metrics, start=1):
+        best = _best(metric, {i: m[metric] for i, m in complete.items() if metric in m})
+        if best is not None:
+            rows[best][column] += " *"
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    lines = ["  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+    lines.insert(1, "  ".join("-" * w for w in widths))
+    return lines

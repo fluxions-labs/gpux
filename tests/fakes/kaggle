@@ -99,11 +99,10 @@ elif args[:2] == ["kernels", "list"]:
     with state("kaggle") as data:
         owner = scenario("kaggle_user", "student")
         refs = [ref for ref in data if ref.startswith(f"{owner}/")]
-    start = int(opt("--page-token") or 0)
-    end = start + int(scenario("list_page_size", opt("--page-size")))
-    if end < len(refs):
-        print(f"Next Page Token = {end}")
-    page = refs[start:end]
+    # Like the real CLI with --mine: no token or other sign that more pages exist.
+    size = int(scenario("list_page_size", opt("--page-size")))
+    start = (int(opt("--page") or 1) - 1) * size
+    page = refs[start : start + size]
     print(json.dumps([{"ref": ref} for ref in page]) if page else "Not found")
 elif args[:2] == ["kernels", "logs"]:
     with state("kaggle") as data:

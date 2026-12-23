@@ -501,31 +501,26 @@ class Kaggle(Backend):
     # ---- cleaning up ----
 
     def notebook_absent(self, notebook: str) -> bool:
-        """Confirm absence in the signed-in owner's notebook list."""
-        args = ["kernels", "list", "--mine", "--page-size", "100", "--format", "json"]
-        target = notebook.lower()
-        token = ""
-        seen = set()
-        while token not in seen:
-            seen.add(token)
-            paging = ["--page-token", token] if token else []
-            reply = self.tool.run(*args, *paging)
+        """True only if the owner's whole notebook list lacks this one.
+
+        Kaggle does not say when more pages follow, so gpux reads on until it
+        gets an empty page. Anything unexpected means "not confirmed".
+        """
+        for page in range(1, 101):
+            reply = self.tool.run(
+                "kernels", "list", "--mine", "--sort-by", "dateCreated",
+                "--page-size", "100", "--page", str(page), "--format", "json",
+            )
             if reply.code != 0:
                 return False
-            body = reply.out.strip()
-            token = ""
-            if body.startswith("Next Page Token = "):
-                header, _, body = body.partition("\n")
-                token = header.removeprefix("Next Page Token = ").strip()
-            if body.strip() != "Not found":
-                try:
-                    rows = json.loads(body)
-                    if not isinstance(rows, list) or any(row["ref"].lower() == target for row in rows):
-                        return False
-                except (ValueError, KeyError, TypeError, AttributeError):
-                    return False
-            if not token:
+            if reply.out.strip() == "Not found":
                 return True
+            try:
+                refs = [row["ref"].lower() for row in json.loads(reply.out[reply.out.index("[") :])]
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return False
+            if not refs or notebook.lower() in refs:
+                return False
         return False
 
     def verify(self, attempt: Attempt) -> Proof:

@@ -1,3 +1,7 @@
+import sys
+
+import pytest
+
 from gpux import cli
 from gpux import store as st
 
@@ -45,3 +49,42 @@ def test_quota(world, capsys):
     assert cli.main(["quota"]) == 0
     out = capsys.readouterr().out
     assert "29.5 of 30 GPU hours" in out and "799 compute units" in out
+
+
+@pytest.fixture
+def no_colab(world, tmp_path, monkeypatch):
+    """A terminal, no Colab tool, and a pipx that would install one."""
+    tools = tmp_path / "bin"
+    (tools / "colab").rename(tmp_path / "colab")
+    (tools / "pipx").write_text(f'#!/bin/sh\necho "$@" > "{tmp_path}/pipx.log"\ncp "{tmp_path}/colab" "{tools}/colab"\n')
+    (tools / "pipx").chmod(0o755)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    return tmp_path
+
+
+def test_setup_installs_a_missing_tool_when_told_to(no_colab, monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    assert cli.main(["setup"]) == 0
+    assert (no_colab / "pipx.log").read_text().startswith("install google-colab-cli")
+    assert "Ready: Colab and Kaggle" in capsys.readouterr().out
+
+
+def test_setup_installs_nothing_without_a_yes(no_colab, monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+    assert cli.main(["setup"]) == 0
+    assert not (no_colab / "pipx.log").exists()
+    assert "Ready: Kaggle." in capsys.readouterr().out
+
+
+def test_a_failed_install_leaves_the_other_service_usable(no_colab, monkeypatch, capsys):
+    (no_colab / "bin" / "pipx").write_text("#!/bin/sh\nexit 1\n")
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    assert cli.main(["setup"]) == 0
+    assert "Ready: Kaggle." in capsys.readouterr().out
+
+
+def test_setup_without_pipx_says_where_to_get_it(no_colab, monkeypatch, capsys):
+    (no_colab / "bin" / "pipx").unlink()
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    cli.main(["setup"])
+    assert "https://pipx.pypa.io" in capsys.readouterr().out

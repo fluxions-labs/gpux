@@ -15,6 +15,7 @@ gpux clean                         remove what gpux left on your accounts
 You need macOS or Linux (Colab's tool does not support Windows), [pipx](https://pipx.pypa.io), and your own Google and Kaggle accounts.
 
 ```
+pipx ensurepath        # once, then open a new terminal
 pipx install google-colab-cli
 pipx install kaggle
 pipx install /path/to/gpu-harness

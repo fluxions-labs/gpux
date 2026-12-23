@@ -97,6 +97,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vary", type=sweep, metavar="NAME=A,B,C", help="same as the positional form")
     p = commands.add_parser("check", help="look again at unfinished runs, without starting anything")
     p.add_argument("run_id", nargs="?")
+    p = commands.add_parser("clean", help="remove VMs and notebooks that gpux can prove it created")
+    p.add_argument("run_id", nargs="?")
+    p.add_argument("--yes", action="store_true", help="do not ask before removing")
+    p.add_argument("--forget", action="store_true",
+                   help="with a run ID: stop tracking submissions that were never confirmed. Removes nothing")
     return parser
 
 
@@ -149,6 +154,12 @@ def main(argv: list[str] | None = None) -> int:
             return setup.quota(store)
         if args.command == "check":
             return scheduler.check(store, args.run_id)
+        if args.command == "clean":
+            if args.forget and not args.run_id:
+                parser.error("--forget needs a run ID")
+            if args.forget:
+                return scheduler.forget(store, args.run_id)
+            return scheduler.clean(store, args.run_id, args.yes)
         job = make_job(parser, args, extra)
         services = ["kaggle", "colab"] if args.on == "auto" else [args.on]
         if args.command == "race":

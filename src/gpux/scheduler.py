@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -325,9 +327,109 @@ def check(store: Store, run_id: str | None) -> int:
     return 0
 
 
+def what(attempt: Attempt) -> str:
+    """The exact resource an attempt points to."""
+    if attempt.service == "kaggle":
+        return f"Kaggle notebook {attempt.notebook}"
+    return f"Colab VM {attempt.endpoint}" if attempt.endpoint else f"Colab VM for {attempt.name} (never identified)"
+
+
+def clean(store: Store, run_id: str | None, yes: bool) -> int:
+    """List what gpux can prove it created, ask, then remove exactly that."""
+    held = [a for a in store.all(run_id) if a.may_hold_resource]
+    if not held:
+        say("nothing to clean up")
+        return 0
+    removable, kept = [], 0
+    with contextlib.ExitStack() as locks:
+        locked = {rid: locks.enter_context(store.lock_run(rid)) for rid in {a.run_id for a in held}}
+        print("Checking what belongs to gpux...")
+
+        def inspect(attempt: Attempt):
+            if not locked[attempt.run_id]:
+                return attempt, None
+            attempt = store.load(attempt.attempt_id)
+            store.recover(attempt)
+            return attempt, BACKENDS[attempt.service](store).verify(attempt)
+
+        with ThreadPoolExecutor(4) as pool:
+            checked = list(pool.map(inspect, held))
+        for attempt, proof in checked:
+            if proof is None:
+                print(f"  busy    {what(attempt)}: a gpux command is using it")
+                kept += 1
+            elif proof.ok:
+                state = "" if attempt.settled else f"  <- {report.describe(attempt)}"
+                print(f"  remove  {what(attempt)}{state}")
+                removable.append(attempt)
+            elif proof.gone:
+                print(f"  gone    {what(attempt)}")
+                store.move(attempt, released=True, release_error="")
+            else:
+                print(f"  keep    {what(attempt)}: {proof.reason}")
+                show_manual_steps(store, attempt)
+                kept += 1
+        if not removable:
+            return 1 if kept else 0
+        if any(a.service == "kaggle" for a in removable):
+            print("Deleting a Kaggle notebook removes its saved output too. Copies in runs/ stay.")
+        if not yes:
+            try:
+                answer = input(f"Remove {'this' if len(removable) == 1 else f'these {len(removable)}'}? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                print("Nothing was removed.")
+                return 1
+        for attempt in removable:
+            # release() proves ownership again: things may have changed meanwhile.
+            proof = BACKENDS[attempt.service](store).release(attempt)
+            if proof.ok or proof.gone:
+                print(f"  removed {what(attempt)}")
+            else:
+                print(f"  kept    {what(attempt)}: {proof.reason}")
+                kept += 1
+    return 1 if kept else 0
+
+
+def show_manual_steps(store: Store, attempt: Attempt) -> None:
+    if attempt.service == "kaggle":
+        print(f"          look for it at https://www.kaggle.com/code/{attempt.notebook}")
+        return
+    if attempt.endpoint:
+        return
+    try:
+        suspects = BACKENDS["colab"](store).unexplained(attempt)
+    except ServiceProblem:
+        return
+    for endpoint in suspects:
+        print(f"          {endpoint} appeared since then. If it is not yours to keep: colab stop -s {endpoint}")
+    if not suspects:
+        print(f"          no unexplained VM is running. To forget it: gpux clean {attempt.run_id} --forget")
+
+
+def forget(store: Store, run_id: str) -> int:
+    """Drop records that can never be proven, without touching any service."""
+    count = 0
+    with store.lock_run(run_id) as free:
+        for attempt in store.all(run_id) if free else []:
+            store.recover(attempt)
+            if attempt.submit == st.UNKNOWN and attempt.may_hold_resource:
+                store.move(attempt, released=True, detail="forgotten by you; gpux removed nothing")
+                count += 1
+    say(f"forgot {count} unconfirmed submission{'s' * (count != 1)}. Nothing was removed from your accounts")
+    return 0
+
+
 def remind(store: Store) -> None:
     """Mention anything gpux created that may still exist."""
     held = [a for a in store.all() if a.may_hold_resource]
+    idle = set()
+    for run_id in {a.run_id for a in held}:
+        with store.lock_run(run_id) as free:
+            if free:
+                idle.add(run_id)
+    held = [a for a in held if a.run_id in idle]  # the rest are in use right now
     vms = sum(a.service == "colab" for a in held)
     books = len(held) - vms
     parts = []

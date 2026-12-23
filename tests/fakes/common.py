@@ -19,7 +19,11 @@ def state(name):
         fcntl.flock(lock, fcntl.LOCK_EX)
         data = json.loads(path.read_text()) if path.exists() else {}
         yield data
-        path.write_text(json.dumps(data))
+        # gpux may kill this process at any moment, so replace the file in one
+        # step. A half-written one would break every later call.
+        partial = ROOT / f"{name}.json.part"
+        partial.write_text(json.dumps(data))
+        partial.replace(path)
 
 
 def scenario(key, default=None):

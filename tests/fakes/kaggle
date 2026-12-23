@@ -36,6 +36,12 @@ elif args[0] == "quota":
     if scenario("kaggle_signed_out"):
         fail("You are not authenticated")
     left = scenario("quota", 29.5)
+    if scenario("quota_garbage"):
+        print("Something unexpected")
+        sys.exit(0)
+    with state("kaggle") as data:
+        pushes = sum(len(book.get("versions", [])) for book in data.values())
+    left = max(0.0, left - pushes * scenario("quota_per_job", 0.0))
     print(json.dumps([{"resource": "GPU", "used": "0.5h", "remaining": f"{left}h", "total": "30.00h", "refreshAt": "x"}]))
 elif args[:2] == ["config", "view"]:
     print(f"Configuration values from /x\n- username: {scenario('kaggle_user', 'student')}\n- path: None")

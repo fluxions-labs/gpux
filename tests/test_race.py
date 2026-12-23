@@ -129,3 +129,22 @@ def test_bad_seeds_are_refused_locally(world, race, argv):
     with pytest.raises(SystemExit):
         race(*argv)
     assert world.store.all() == [] and not world.calls()
+
+
+def test_the_preferred_service_gets_the_first_job(world, race):
+    world.scenario(quota=2.0)  # inside the reserve: Colab goes first
+    code, out, err = race("lr=0.1,0.2,0.3")
+    assert code == 0 and "Colab goes first" in err
+    first = [a for a in world.store.all() if a.label == "lr=0.1"]
+    assert first and first[0].service == "colab"
+    assert {a.service for a in world.store.all()} == {"kaggle", "colab"}, "Kaggle still helps"
+
+
+def test_kaggle_rereads_its_balance_before_each_job(world, race):
+    # 1.5 h at the start; each push costs 1 h. A 30 min job needs 0.75 h.
+    world.scenario(quota=1.5, quota_per_job=1.0)
+    code, out, err = race("lr=0.1,0.2,0.3,0.4")
+    assert code == 0
+    assert len(world.calls("kernels", "push")) == 1, "the second Kaggle job must see the lower balance"
+    assert "0.5 GPU hours left, and this job could need 0.8" in err
+    assert sum(a.launch == st.FINISHED for a in world.store.all()) == 4

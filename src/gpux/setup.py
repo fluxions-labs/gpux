@@ -148,6 +148,15 @@ def setup(store: Store) -> int:
     return 0
 
 
+def kaggle_line(q: dict) -> str:
+    text = f"{q['remaining']:.1f} of {q['total']:.0f} GPU hours left this week"
+    return f"{text}, resets {q['refresh'][:10]}" if q.get("refresh") else text
+
+
+def colab_line(units: float) -> str:
+    return f"{units:.0f} compute units left" if units > 0 else "free T4s, when one is available"
+
+
 def quota(store: Store) -> int:
     def ask(work):
         try:
@@ -155,16 +164,8 @@ def quota(store: Store) -> int:
         except ServiceProblem as e:
             return f"unavailable ({e})"
 
-    def kaggle() -> str:
-        q = Kaggle(store).quota()
-        return f"{q['remaining']:.1f} of {q['total']:.0f} GPU hours left, resets {q['refresh'][:10]}"
-
-    def colab() -> str:
-        units = Colab(store).units()
-        return f"{units:.0f} compute units left" if units > 0 else "free T4s, when available (no compute units)"
-
     with ThreadPoolExecutor() as pool:
-        k = pool.submit(ask, kaggle)
-        c = pool.submit(ask, colab)
+        k = pool.submit(ask, lambda: kaggle_line(Kaggle(store).quota()))
+        c = pool.submit(ask, lambda: colab_line(Colab(store).units()))
         print(f"Kaggle  {k.result()}\nColab   {c.result()}")
     return 0

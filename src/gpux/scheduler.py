@@ -15,11 +15,12 @@ from pathlib import Path
 
 from . import remote, report
 from . import store as st
-from .backends import BACKENDS, PROVIDER_EXTRA, Backend, ServiceProblem, seconds_setting
+from .backends import BACKENDS, PROVIDER_EXTRA, Backend, Colab, Kaggle, ServiceProblem, seconds_setting
 from .store import Attempt, Store
 
 
 DROP_RETRIES = 2  # extra tries after a connection that dropped before the script
+KAGGLE_RESERVE = 3 * 3600  # keep this much of Kaggle's week for later, if Colab can take the job
 
 
 @dataclass
@@ -76,18 +77,72 @@ def make_attempt(backend: Backend, job: Job, run_id: str, run_dir: Path) -> tupl
     return attempt, payload
 
 
-def why_not(backend: Backend, job: Job) -> str:
-    """A reason this service cannot take the job, found before submitting."""
+def hours_needed(job: Job) -> float:
+    return (job.time_limit + PROVIDER_EXTRA) / 3600
+
+
+def why_not(backend: Backend, job: Job, quota: dict | None = None) -> str:
+    """A reason this service cannot take the job, found before submitting.
+
+    `quota` is a snapshot taken moments ago, for the first job only. Later
+    jobs pass nothing, so the balance is read again after each one.
+    """
     try:
         backend.account()
         if backend.name == "kaggle" and job.need_gpu:
-            left = backend.quota()["remaining"]
-            needed = (job.time_limit + PROVIDER_EXTRA) / 3600
+            left = (quota or backend.quota())["remaining"]
+            needed = hours_needed(job)
             if left < needed:
                 return f"{left:.1f} GPU hours left, and this job could need {needed:.1f}"
     except ServiceProblem as e:
         return str(e)
     return ""
+
+
+@dataclass
+class Snapshot:
+    """What both services said at the start. Shown once, and used to pick the
+    first service; after that, Kaggle's balance is re-read before each job."""
+
+    kaggle: dict | None = None  # Kaggle.quota(), or None if it could not be read
+    colab_units: float | None = None
+
+    @classmethod
+    def take(cls, store: Store, services: list[str]) -> "Snapshot":
+        def quiet(work):
+            try:
+                return work()
+            except ServiceProblem:
+                return None
+
+        from concurrent.futures import ThreadPoolExecutor as Pool
+
+        with Pool(2) as pool:
+            k = pool.submit(quiet, Kaggle(store).quota) if "kaggle" in services else None
+            c = pool.submit(quiet, Colab(store).units) if "colab" in services else None
+            return cls(k.result() if k else None, c.result() if c else None)
+
+    def line(self) -> str:
+        from . import setup
+
+        parts = []
+        if self.kaggle is not None:
+            parts.append(f"Kaggle: {setup.kaggle_line(self.kaggle)}")
+        if self.colab_units is not None:
+            parts.append(f"Colab: {setup.colab_line(self.colab_units)}")
+        return ". ".join(parts)
+
+
+def order_services(snapshot: Snapshot, job: Job, services: list[str]) -> tuple[list[str], str]:
+    """Kaggle first, unless this job would eat into the reserve and Colab is
+    there to take it. Returns the order and the reason, if the order changed."""
+    if services != ["kaggle", "colab"] or snapshot.kaggle is None or not job.need_gpu:
+        return services, ""
+    left = snapshot.kaggle["remaining"]
+    reserve = seconds_setting("GPUX_KAGGLE_RESERVE", KAGGLE_RESERVE) / 3600
+    if left - hours_needed(job) < reserve:
+        return ["colab", "kaggle"], f"Kaggle has {left:.1f} hours left, so Colab goes first"
+    return services, ""
 
 
 def execute(backend: Backend, attempt: Attempt, payload: str, say, log) -> None:
@@ -170,7 +225,8 @@ class Offer:
         return False
 
 
-def run_job(store: Store, job: Job, services: list[str], run_id: str, run_dir: Path, cancel: threading.Event):
+def run_job(store: Store, job: Job, services: list[str], run_id: str, run_dir: Path, cancel: threading.Event,
+            snapshot: Snapshot | None = None):
     """Try the services in order. Returns the last attempt, or None.
 
     The next service is tried only after a confirmed non-start. After any
@@ -182,7 +238,7 @@ def run_job(store: Store, job: Job, services: list[str], run_id: str, run_dir: P
         if cancel.is_set():
             break
         backend = BACKENDS[name](store, cancel)
-        problem = why_not(backend, job)
+        problem = why_not(backend, job, snapshot.kaggle if snapshot else None)
         if problem:
             say(f"skipping {backend.label}: {problem}")
             continue
@@ -243,14 +299,26 @@ def explain_leftover(attempt: Attempt) -> None:
         say(f"remove it:   gpux clean {attempt.run_id}")
 
 
+def opening(store: Store, job: Job, services: list[str]) -> tuple[Snapshot, list[str]]:
+    """Read both balances once, say them, and decide which service goes first."""
+    snapshot = Snapshot.take(store, services)
+    if (line := snapshot.line()):
+        say(line)
+    services, reason = order_services(snapshot, job, services)
+    if reason:
+        say(reason)
+    return snapshot, services
+
+
 def run(store: Store, job: Job, services: list[str]) -> int:
     run_id = new_run_id()
     run_dir = Path.cwd() / "runs" / run_id
     cancel = threading.Event()
     done: list[Attempt | None] = [None]
+    snapshot, services = opening(store, job, services)
 
     def work():
-        done[0] = run_job(store, job, services, run_id, run_dir, cancel)
+        done[0] = run_job(store, job, services, run_id, run_dir, cancel, snapshot)
 
     with store.lock_run(run_id):
         interrupted = supervise(work, cancel)
@@ -277,7 +345,8 @@ class Race:
     do not, because they may already be running.
     """
 
-    def __init__(self, store: Store, jobs: list[Job], services: list[str], run_id: str, run_dir: Path, cancel):
+    def __init__(self, store: Store, jobs: list[Job], services: list[str], run_id: str, run_dir: Path, cancel,
+                 snapshot: Snapshot | None = None):
         self.store, self.services, self.cancel = store, services, cancel
         self.run_id, self.run_dir = run_id, run_dir
         self.waiting = deque(jobs)
@@ -285,14 +354,32 @@ class Race:
         self.changed = threading.Condition()
         self.attempts: dict[str, Attempt] = {}  # latest attempt for each label
         self.failure: BaseException | None = None
+        self.snapshot = snapshot or Snapshot()
+        # The first service in the list gets the first job, whichever thread
+        # wakes first. The hold is lifted when it takes one, or gives up.
+        self.hold: str | None = services[0] if len(services) > 1 else None
 
-    def next_job(self) -> Job | None:
-        """Wait while the queue is empty but another service might hand a job back."""
+    def release_hold(self, name: str) -> None:
         with self.changed:
-            while not self.waiting and self.active and not self.cancel.is_set():
-                self.changed.wait(0.5)
+            if self.hold == name:
+                self.hold = None
+                self.changed.notify_all()
+
+    def next_job(self, name: str) -> Job | None:
+        """Wait while the queue is empty but another service might hand a job
+        back, or while the first job is being held for another service."""
+        with self.changed:
+            while not self.cancel.is_set():
+                held = self.hold is not None and self.hold != name and bool(self.waiting)
+                if held or (not self.waiting and self.active):
+                    self.changed.wait(0.5)
+                    continue
+                break
             if not self.waiting or self.cancel.is_set():
                 return None
+            if self.hold == name:
+                self.hold = None
+                self.changed.notify_all()
             self.active += 1
             return self.waiting.popleft()
 
@@ -304,12 +391,19 @@ class Race:
             self.changed.notify_all()
 
     def work(self, name: str) -> None:
+        try:
+            self._work(name)
+        finally:
+            self.release_hold(name)
+
+    def _work(self, name: str) -> None:
         backend = BACKENDS[name](self.store, self.cancel)
-        while job := self.next_job():
+        quota = self.snapshot.kaggle  # for the first check only; then re-read
+        while job := self.next_job(name):
             give_back = None
             try:
                 tag = f"{job.label} on {backend.label}"
-                problem = why_not(backend, job)
+                problem, quota = why_not(backend, job, quota), None
                 if problem:
                     say(f"{backend.label} is leaving the race: {problem}")
                     give_back = job
@@ -350,7 +444,8 @@ def race(store: Store, jobs: list[Job], services: list[str], kind: str = "race")
     run_id = new_run_id()
     run_dir = Path.cwd() / "runs" / run_id
     cancel = threading.Event()
-    contest = Race(store, jobs, services, run_id, run_dir, cancel)
+    snapshot, services = opening(store, jobs[0], services)
+    contest = Race(store, jobs, services, run_id, run_dir, cancel, snapshot)
     with store.lock_run(run_id):
         interrupted = supervise(contest.run, cancel)
     results = [(job.label, contest.attempts.get(job.label)) for job in jobs]

@@ -41,6 +41,40 @@ def test_auto_prefers_kaggle(world, script):
     assert last(world).service == "kaggle" and not world.calls("new")
 
 
+def test_the_balance_is_shown_before_the_run(world, script, capfd):
+    script()
+    assert cli.main(["train.py"]) == 0
+    err = capfd.readouterr().err
+    assert "Kaggle: 29.5 of 30 GPU hours left this week" in err and "Colab: 799 compute units left" in err
+    assert len(world.calls("quota")) <= 3, "the opening balance must not be re-read for the single job"
+
+
+def test_colab_goes_first_when_kaggle_is_nearly_out(world, script, capfd):
+    script()
+    world.scenario(quota=2.0)  # enough for one 45 min job, but inside the 3 h reserve
+    assert cli.main(["train.py"]) == 0
+    err = capfd.readouterr().err
+    assert "Kaggle has 2.0 hours left, so Colab goes first" in err
+    assert last(world).service == "colab" and not world.calls("kernels", "push")
+
+
+def test_an_unreadable_balance_keeps_kaggle_first(world, script, capfd):
+    script()
+    world.scenario(quota_garbage=True)
+    assert cli.main(["train.py"]) == 0
+    err = capfd.readouterr().err
+    assert "so Colab goes first" not in err and "GPU hours left this week" not in err
+    assert last(world).service == "colab", "Kaggle was tried first and could not be used"
+    assert "skipping Kaggle" in err
+
+
+def test_an_explicit_service_ignores_the_reserve(world, script, capfd):
+    script()
+    world.scenario(quota=2.0)
+    assert cli.main(["train.py", "--on", "kaggle"]) == 0
+    assert last(world).service == "kaggle" and "Colab goes first" not in capfd.readouterr().err
+
+
 def test_script_exit_code_is_returned_and_never_retried(world, script):
     script("import sys; sys.exit(7)")
     assert cli.main(["train.py"]) == 7

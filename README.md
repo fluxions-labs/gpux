@@ -1,3 +1,5 @@
+![gpux comparing three learning rates on a Colab GPU](https://raw.githubusercontent.com/mrinalchaturvedi27/gpux/main/docs/demo.gif)
+
 # gpux
 
 Run single-file Python jobs on your Colab and Kaggle accounts from the terminal.
@@ -55,8 +57,6 @@ gpux race train.py lr=0.1,0.01 --seeds 3
 
 Run `gpux --help` or `gpux <command> --help` for all options. For a runnable
 example, clone this repository and run `gpux examples/digits.py`.
-
-![gpux comparing three learning rates on a Colab GPU](https://raw.githubusercontent.com/mrinalchaturvedi27/gpux/main/docs/demo.gif)
 
 ## Output and checkpoints
 

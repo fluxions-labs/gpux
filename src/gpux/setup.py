@@ -63,7 +63,11 @@ def check_colab(store: Store) -> Health:
             return health
         health.good("signed in, with the permissions gpux needs")
         health.ready = True
-        health.good(f"{colab.units():.0f} compute units; GPU runs may use them")
+        units = colab.units()
+        if units > 0:
+            health.good(f"{units:.0f} compute units; GPU runs may use them")
+        else:
+            health.good("free account: T4 GPUs at no cost, when Colab has one to spare")
     except NotInstalled:
         health.bad(f"not installed. Run: {INSTALL['colab']}  (needs Python {NEEDS_PYTHON['colab']}+)")
     except ServiceProblem as e:
@@ -155,8 +159,12 @@ def quota(store: Store) -> int:
         q = Kaggle(store).quota()
         return f"{q['remaining']:.1f} of {q['total']:.0f} GPU hours left, resets {q['refresh'][:10]}"
 
+    def colab() -> str:
+        units = Colab(store).units()
+        return f"{units:.0f} compute units left" if units > 0 else "free T4s, when available (no compute units)"
+
     with ThreadPoolExecutor() as pool:
         k = pool.submit(ask, kaggle)
-        c = pool.submit(ask, lambda: f"{Colab(store).units():.0f} compute units left")
+        c = pool.submit(ask, colab)
         print(f"Kaggle  {k.result()}\nColab   {c.result()}")
     return 0

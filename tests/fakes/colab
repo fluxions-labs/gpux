@@ -43,7 +43,7 @@ elif args == ["whoami"]:
     for s in scenario("scopes", ["colaboratory", "userinfo.email"]):
         print(f"  - https://www.googleapis.com/auth/{s}")
 elif args == ["usage"]:
-    print("Current balance: 799.40 compute units\nUsage rate: 0.00/hr")
+    print(f"Current balance: {scenario('units', 799.4):.2f} compute units\nUsage rate: 0.00/hr")
 elif args == ["sessions"]:
     with state("colab") as vms:
         vms = dict(vms)

@@ -48,7 +48,7 @@ Large files in the current folder, such as downloaded datasets, are packed too, 
 
 ## Good to know
 
-- **Where it runs:** Kaggle first, because its weekly GPU hours are free. Colab next, which may use compute units from your account; gpux says so before it starts. Choose with `--on kaggle` or `--on colab`.
+- **Where it runs:** both services give free GPUs. gpux tries Kaggle first, because its 30 free hours a week are clearly counted, then Colab. Free Colab accounts get a T4 when one is available. If your account has compute units, a run may use some; gpux says so before it starts. Choose with `--on kaggle` or `--on colab`.
 - **Two services are not one big GPU.** A race runs separate jobs side by side. One training run does not get faster.
 - **Kaggle can queue.** After 20 minutes gpux stops waiting and leaves the job pending; `gpux check` collects it later. Change this with `--queue-limit`.
 - **`--time-limit` counts only your script,** not queueing or setup. The default is 30m, the most is 6h.

@@ -117,7 +117,7 @@ def run_job(store: Store, job: Job, services: list[str], run_id: str, run_dir: P
             say(f"skipping {backend.label}: {problem}")
             continue
         if name == "colab" and job.need_gpu:
-            say("using Colab, which may use compute units from your account")
+            say(f"using Colab, {backend.cost()}")
         else:
             say(f"using {backend.label}")
         attempt, payload = make_attempt(backend, job, run_id, run_dir)
@@ -243,7 +243,7 @@ class Race:
                     say(f"{backend.label} is leaving the race: {problem}")
                     give_back = job
                     return
-                units = ", which may use compute units" if name == "colab" and job.need_gpu else ""
+                units = f", {backend.cost()}" if name == "colab" and job.need_gpu else ""
                 say(f"{tag}{units}")
                 attempt, payload = make_attempt(backend, job, self.run_id, self.run_dir)
                 self.attempts[job.label] = attempt

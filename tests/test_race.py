@@ -37,7 +37,7 @@ def test_each_value_runs_once_and_both_services_help(world, race):
     assert sorted(a.label for a in world.store.all()) == ["lr=0.1", "lr=0.2", "lr=0.3", "lr=0.4"]
     assert {a.service for a in world.store.all()} == {"kaggle", "colab"}
     assert "0.9 *" in rows(out)["lr=0.1"] and out.count("*") == 2
-    assert "n 5" in out and "may use compute units" in err
+    assert "n 5" in out and "may use some of your 799 compute units" in err
 
 
 def test_vary_is_the_same_as_positional(world, race):

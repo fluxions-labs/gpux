@@ -53,7 +53,7 @@ def test_falls_back_only_when_kaggle_cannot_start_it(world, script, capfd, scena
     world.scenario(**scenario)
     assert cli.main(["train.py"]) == 0
     assert last(world).service == "colab" and last(world).launch == st.FINISHED
-    assert "may use compute units" in capfd.readouterr().err
+    assert "may use some of your 799 compute units" in capfd.readouterr().err
 
 
 def test_no_gpu_on_kaggle_falls_back(world, script, tmp_path, monkeypatch):
@@ -241,3 +241,13 @@ def _raise(error):
         raise error
 
     return fail
+
+
+def test_free_accounts_are_not_warned_about_units(world, script, capfd):
+    script()
+    world.scenario(units=0)
+    assert cli.main(["train.py", "--on", "colab"]) == 0
+    err = capfd.readouterr().err
+    assert "free T4 allowance" in err and "compute units" not in err
+    cli.main(["setup"])
+    assert "T4 GPUs at no cost" in capfd.readouterr().out

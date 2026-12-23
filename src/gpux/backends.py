@@ -690,6 +690,16 @@ class Colab(Backend):
             raise ServiceProblem(f"could not read Colab usage: {tail(reply.out)}")
         return float(found.group(1).replace(",", ""))
 
+    def cost(self) -> str:
+        """What a GPU run may cost this account, in words."""
+        try:
+            units = self.units()
+        except ServiceProblem:
+            return "which may use compute units if your account has any"
+        if units > 0:
+            return f"which may use some of your {units:.0f} compute units"
+        return "on its free T4 allowance"
+
     def sessions(self) -> dict[str, str]:
         """{endpoint: name} of every VM on the account.
 

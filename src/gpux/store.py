@@ -112,6 +112,11 @@ class Attempt:
         return self.may_retry or self.launch == FINISHED
 
     @property
+    def unfinished(self) -> bool:
+        """True if `gpux check` could still learn something."""
+        return self.submit not in (PREPARED, REJECTED) and not self.settled and not self.released
+
+    @property
     def may_hold_resource(self) -> bool:
         """True if a VM or notebook may still exist because of this attempt."""
         return not self.released and self.submit in (SUBMITTING, UNKNOWN, ACCEPTED)

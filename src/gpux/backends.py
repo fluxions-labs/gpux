@@ -182,8 +182,10 @@ class Backend:
     name = ""
     label = ""
 
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, cancel: threading.Event | None = None):
         self.store = store
+        # Set by Ctrl-C. Submissions always finish; only waiting is cut short.
+        self.cancel = cancel or threading.Event()
         self.tool = Tool(self.name)
         self.poll = seconds_setting("GPUX_POLL", 10)
         self.launch_wait = seconds_setting("GPUX_LAUNCH_WAIT", LAUNCH_WAIT)
@@ -383,7 +385,9 @@ class Kaggle(Backend):
             return
         say(f"queued on Kaggle: {attempt.url}")
         target = f"{attempt.notebook}/{attempt.version}"
-        queue_until = time.monotonic() + attempt.queue_limit
+        queued_at = time.monotonic()
+        queue_until = queued_at + attempt.queue_limit
+        say_at = queued_at + 60
         finish_by = None
         feed: KaggleFeed | None = None
         try:
@@ -401,7 +405,13 @@ class Kaggle(Backend):
                 if status and status not in ("QUEUED", "NEW_SCRIPT") and finish_by is None:
                     say("Kaggle machine is running")
                     finish_by = now + attempt.time_limit + self.local_extra
-                    feed = KaggleFeed(self.tool, target, attempt.attempt_id, log)
+                    feed = KaggleFeed(self.tool, target, attempt.attempt_id, log, self.cancel)
+                if self.cancel.is_set():
+                    self.store.move(attempt, detail="you stopped watching; Kaggle may still run it")
+                    return
+                if finish_by is None and now > say_at:
+                    say(f"still in Kaggle's queue after {round((now - queued_at) / 60)} min")
+                    say_at = now + 120
                 if finish_by is None and now > queue_until:
                     self.store.move(attempt, detail="still queued on Kaggle when --queue-limit ran out")
                     return
@@ -411,7 +421,7 @@ class Kaggle(Backend):
                 if feed:
                     self._show(feed, attempt, wait=self.poll)
                 else:
-                    time.sleep(self.poll)
+                    self.cancel.wait(self.poll)
         finally:
             if feed:
                 feed.close()
@@ -506,8 +516,9 @@ class KaggleFeed:
     skipped.
     """
 
-    def __init__(self, tool: Tool, target: str, attempt_id: str, log: Say):
+    def __init__(self, tool: Tool, target: str, attempt_id: str, log: Say, cancel: threading.Event):
         self.tool, self.target, self.attempt_id, self.log = tool, target, attempt_id, log
+        self.cancel = cancel
         self.read = 0  # lines received, for skipping after a restart
         self.shown = 0  # lines of the script's own output
         self.started = self.reported = False
@@ -519,13 +530,13 @@ class KaggleFeed:
 
     def pump(self, wait: float) -> None:
         until = time.monotonic() + wait
-        while (left := until - time.monotonic()) > 0:
+        while (left := until - time.monotonic()) > 0 and not self.cancel.is_set():
             try:
-                line = self.reader.next(left)
+                line = self.reader.next(min(left, 0.5))
             except queue.Empty:
-                return
+                continue
             if line is None:
-                time.sleep(left)
+                self.cancel.wait(left)
                 self._open()
                 return
             self.position += 1
@@ -678,8 +689,15 @@ class Colab(Backend):
         self.allocate(attempt)
         if attempt.submit != st.ACCEPTED:
             return
+        if self.cancel.is_set():
+            self.release(attempt)
+            return
         say("Colab machine is ready")
         self.launch(attempt, payload, log)
+        if self.cancel.is_set() and not attempt.settled:
+            if attempt.launch == st.SENDING:
+                self.store.move(attempt, launch=st.LAUNCH_UNKNOWN)
+            self.store.move(attempt, launch=st.LOST, detail="you stopped it")
         # Only stop the VM once the script is known to have ended, or its time
         # is long over. An unclear launch might still be working.
         if attempt.launch in (st.FINISHED, st.NOT_STARTED, st.LOST):
@@ -699,10 +717,10 @@ class Colab(Backend):
         reported = False
         try:
             with open(folder / "log.txt", "w", encoding="utf-8") as saved:
-                while not reported:
+                while not reported and not self.cancel.is_set():
                     deadline = finish_by or launch_by
                     try:
-                        line = reader.next(max(0.01, min(5, deadline - time.monotonic())))
+                        line = reader.next(max(0.01, min(0.5, deadline - time.monotonic())))
                     except queue.Empty:
                         if time.monotonic() >= deadline:
                             break
@@ -729,6 +747,8 @@ class Colab(Backend):
             kill(proc)
             os.unlink(path)
 
+        if self.cancel.is_set() and not reported:
+            return
         if attempt.launch == st.SENDING and not reported:
             # No marker was heard. The wrapper also leaves one as a file.
             if self._fetch(attempt, "started.json"):
@@ -745,7 +765,8 @@ class Colab(Backend):
             if finish_by is None or time.monotonic() >= finish_by:
                 self.store.move(attempt, launch=st.LOST, detail="the outcome could not be recovered")
                 return
-            time.sleep(self.poll)
+            if self.cancel.wait(self.poll):
+                return
 
     def _fetch(self, attempt: Attempt, name: str) -> bool:
         publish = remote.FOLDERS["colab"][1].format(id=attempt.attempt_id)

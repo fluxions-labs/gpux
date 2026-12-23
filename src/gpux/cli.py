@@ -3,27 +3,138 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+from pathlib import Path
 
-from . import __version__, setup
+from . import __version__, scheduler, setup
+from .backends import ServiceProblem
 from .store import Store
+
+MAX_TIME_LIMIT = 6 * 3600
+
+EXIT_CODES = """\
+exit codes:
+  the script's own code when it ran (128 + signal if it was killed)
+  124  the time limit was reached
+  125  the job never started
+  123  pending, unclear, or the result could not be recovered; see gpux check
+"""
+
+
+def seconds(text: str) -> int:
+    found = re.fullmatch(r"(\d+)(s|m|h)", text)
+    if not found or int(found.group(1)) == 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a time. Use 90s, 30m or 2h")
+    return int(found.group(1)) * {"s": 1, "m": 60, "h": 3600}[found.group(2)]
+
+
+def time_limit(text: str) -> int:
+    value = seconds(text)
+    if value > MAX_TIME_LIMIT:
+        raise argparse.ArgumentTypeError("the longest time limit is 6h")
+    return value
+
+
+def setting(text: str) -> tuple[str, str]:
+    name, equals, value = text.partition("=")
+    if not equals or not re.fullmatch(r"[A-Za-z_]\w*", name):
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=VALUE")
+    return name, value
+
+
+def add_job_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("script", help="a Python file on this computer")
+    p.add_argument("--on", choices=["auto", "kaggle", "colab"], default="auto",
+                   help="where to run (default: auto, which tries Kaggle's free hours first)")
+    p.add_argument("--cpu", action="store_true", help="do not ask for a GPU")
+    p.add_argument("--time-limit", type=time_limit, default=1800, metavar="TIME",
+                   help="how long the script itself may run, not counting queueing or setup (default: 30m, at most 6h)")
+    p.add_argument("--queue-limit", type=seconds, default=1200, metavar="TIME",
+                   help="how long to wait in Kaggle's queue before leaving the job pending (default: 20m)")
+    p.add_argument("--env", type=setting, action="append", default=[], metavar="NAME=VALUE",
+                   help="ordinary settings such as SEED=1. Never secrets: Kaggle and Colab's tool both save them")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="gpux", description="Run Python scripts on your own Colab and Kaggle GPUs.")
+    parser = argparse.ArgumentParser(
+        prog="gpux",
+        description="Run Python scripts on your own Colab and Kaggle GPUs.",
+        epilog="`gpux train.py` is short for `gpux run train.py`.",
+    )
     parser.add_argument("--version", action="version", version=f"gpux {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     commands.add_parser("setup", help="check sign-ins and fix what is missing")
     commands.add_parser("quota", help="show how much GPU time is left")
+    p = commands.add_parser(
+        "run", help="run a script on a GPU",
+        usage="gpux run [options] script.py [-- script arguments]",
+        description="Files the script writes to its current folder come back to runs/.",
+        epilog=EXIT_CODES, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add_job_options(p)
+    p = commands.add_parser("check", help="look again at unfinished runs, without starting anything")
+    p.add_argument("run_id", nargs="?")
     return parser
 
 
+def load_script(parser: argparse.ArgumentParser, path: str) -> str:
+    """Catch simple mistakes here, before they cost any GPU time."""
+    file = Path(path)
+    if not file.is_file():
+        parser.error(f"there is no file called {path}")
+    if file.suffix != ".py":
+        parser.error(f"{path} is not a .py file")
+    try:
+        source = file.read_text(encoding="utf-8")
+        compile(source, path, "exec")
+    except SyntaxError as e:
+        parser.error(f"{path} has a syntax error on line {e.lineno}: {e.msg}. Nothing was submitted")
+    except ValueError as e:
+        parser.error(f"{path} cannot be read as Python: {e}")
+    return source
+
+
+def make_job(parser: argparse.ArgumentParser, args: argparse.Namespace, extra: list[str]) -> scheduler.Job:
+    if args.env:
+        scheduler.say("--env values are saved by Kaggle and in Colab's local history, so never put secrets there")
+    return scheduler.Job(
+        script=args.script, source=load_script(parser, args.script), args=extra, env=dict(args.env),
+        need_gpu=not args.cpu, time_limit=args.time_limit, queue_limit=args.queue_limit,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    extra: list[str] = []
+    if "--" in argv:
+        split = argv.index("--")
+        argv, extra = argv[:split], argv[split + 1 :]
+    if argv and argv[0].endswith(".py"):
+        argv.insert(0, "run")
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if extra and args.command != "run":
+        parser.error("script arguments after -- only make sense with run")
+
     store = Store()
-    if args.command == "setup":
-        return setup.setup(store)
-    return setup.quota(store)
+    try:
+        if args.command == "setup":
+            return setup.setup(store)
+        if args.command == "quota":
+            return setup.quota(store)
+        if args.command == "check":
+            return scheduler.check(store, args.run_id)
+        job = make_job(parser, args, extra)
+        services = ["kaggle", "colab"] if args.on == "auto" else [args.on]
+        return scheduler.run(store, job, services)
+    except ServiceProblem as e:
+        scheduler.say(str(e))
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        scheduler.remind(store)
 
 
 if __name__ == "__main__":

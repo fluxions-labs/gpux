@@ -534,13 +534,42 @@ def checkpoint_of(store: Store, run_id: str, label: str) -> tuple[dict[str, byte
     folder = Path(a.run_dir) / a.service / a.attempt_id / "outputs"
     if not folder.is_dir():
         return {}, f"its files are not in {folder}"
-    inputs, total = gather_inputs(folder)
-    if total > remote.INPUT_LIMIT:
-        largest = sorted(inputs, key=lambda k: -len(inputs[k]))[:3]
-        sizes = ", ".join(f"{k} ({len(inputs[k]) / 1024**2:.1f} MiB)" for k in largest)
-        return {}, (f"its files total {total / 1024**2:.1f} MiB, more than the {remote.INPUT_LIMIT // 1024**2} MiB "
-                    f"gpux can carry. Largest: {sizes}. Save smaller checkpoints, or delete from {folder}")
+    inputs, _ = gather_inputs(folder)
     return inputs, ""
+
+
+def payload_size(job: Job, service: str) -> int:
+    """How large the script sent to `service` would be, in bytes."""
+    return len(remote.build(
+        attempt_id="0" * 16, service=service, script_name=Path(job.script).name, source=job.source,
+        args=job.args, env=job.env, time_limit=job.time_limit, need_gpu=job.need_gpu, inputs=job.inputs,
+        pip=job.pip, check_size=False,
+    ).encode())
+
+
+def fit_services(jobs: list[Job], services: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Services whose script size limit every job fits. Returns (fitting
+    services, notes about services dropped, problems with jobs that fit nowhere)."""
+    fitting, notes, problems = list(services), [], []
+    for job in jobs:
+        sizes = {s: payload_size(job, s) for s in services}
+        ok = [s for s in services if sizes[s] <= remote.PAYLOAD_LIMIT[s]]
+        raw = sum(len(v) for v in job.inputs.values())
+        name = job.label or "the job"
+        if not ok:
+            limits = " or ".join(f"{s.capitalize()}'s {remote.PAYLOAD_LIMIT[s] / 1e6:.1f} MB" for s in services)
+            largest = sorted(job.inputs, key=lambda k: -len(job.inputs[k]))[:3]
+            files = ", ".join(f"{k} ({len(job.inputs[k]) / 1e6:.1f} MB)" for k in largest)
+            problems.append(f"{name}: its saved files are {raw / 1e6:.1f} MB, and with the script that is "
+                            f"{max(sizes.values()) / 1e6:.1f} MB, more than {limits}. Largest: {files}. "
+                            f"Save smaller checkpoints, or delete some of them from runs/")
+            continue
+        for s in services:
+            if s not in ok and s in fitting:
+                fitting.remove(s)
+                notes.append(f"{name} saved {raw / 1e6:.1f} MB, more than {s.capitalize()}'s "
+                             f"{remote.PAYLOAD_LIMIT[s] / 1e6:.1f} MB scripts allow, so not using {s.capitalize()}")
+    return fitting, notes, problems
 
 
 def plan_resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None,
@@ -567,7 +596,10 @@ def plan_resume(store: Store, run_id: str, services: list[str] | None, time_limi
         ))
     if problems:
         raise CannotResume("cannot continue run " + run_id + ":\n  " + "\n  ".join(problems))
-    return data["kind"], services or data["services"], jobs
+    services, notes, problems = fit_services(jobs, services or data["services"])
+    if problems:
+        raise CannotResume("cannot continue run " + run_id + ":\n  " + "\n  ".join(problems))
+    return data["kind"], services, jobs, notes
 
 
 def resume(store: Store, run_id: str, services: list[str] | None, time_limit: int | None,
@@ -577,10 +609,12 @@ def resume(store: Store, run_id: str, services: list[str] | None, time_limit: in
         with store.lock_run(run_id) as free:
             if not free:
                 raise CannotResume(f"another gpux is working on run {run_id}")
-            kind, services, jobs = plan_resume(store, run_id, services, time_limit, pip)
+            kind, services, jobs, notes = plan_resume(store, run_id, services, time_limit, pip)
     except CannotResume as e:
         say(str(e))
         return 1
+    for note in notes:
+        say(note)
     carried = sum(len(j.inputs) for j in jobs)
     say(f"continuing run {run_id} with {carried} saved file{'s' * (carried != 1)}")
     if kind == "run":

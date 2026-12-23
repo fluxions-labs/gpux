@@ -34,9 +34,12 @@ FOLDERS = {
 # Colab's CLI downloads each file whole, through memory.
 MAX_OUTPUT_BYTES = {"colab": 500 * 1024**2, "kaggle": 2 * 1024**3}
 
-# Files carried back to the GPU by `gpux resume` travel inside the script
-# itself, so they must stay small. Raw bytes, before compression.
-INPUT_LIMIT = 10 * 1024**2
+# How large the whole script may be, in bytes, with a margin. Measured on
+# 2026-12-23: Kaggle refuses a code file over 1 MiB (SaveKernel answers 400);
+# Colab's exec never runs a file over 10,000,000 bytes (the kernel stays
+# silent). Files carried by `gpux resume` travel inside the script, so they
+# are bound by this too.
+PAYLOAD_LIMIT = {"colab": 9_500_000, "kaggle": 1_000_000}
 
 
 def build(
@@ -56,6 +59,7 @@ def build(
     inputs: dict[str, bytes] | None = None,
     pip: list[str] | None = None,
     setup_limit: float = SETUP_LIMIT,
+    check_size: bool = True,
 ) -> str:
     """`inputs` maps a relative path to its content; the wrapper writes them
     into the script's folder before it starts."""
@@ -77,20 +81,26 @@ def build(
         "setup_limit": setup_limit,
     }
     encoded = base64.b64encode(json.dumps(config).encode()).decode()
-    return (
+    payload = (
         f"# Created by gpux. Attempt: {attempt_id}\n"
         f'GPUX_CONFIG = "{encoded}"\n'
         f'GPUX_INPUTS = "{pack_inputs(inputs)}"\n' + WRAPPER
     )
+    size = len(payload.encode())
+    if check_size and size > PAYLOAD_LIMIT[service]:
+        raise ValueError(too_large(service, size))
+    return payload
+
+
+def too_large(service: str, size: int) -> str:
+    limit = PAYLOAD_LIMIT[service]
+    return f"the script would be {size / 1e6:.1f} MB; {service.capitalize()} takes at most {limit / 1e6:.1f} MB"
 
 
 def pack_inputs(inputs: dict[str, bytes] | None) -> str:
     """A zip of the inputs, base64 encoded once. Empty if there are none."""
     if not inputs:
         return ""
-    total = sum(len(data) for data in inputs.values())
-    if total > INPUT_LIMIT:
-        raise ValueError(f"inputs are {total / 1024**2:.1f} MiB; the most is {INPUT_LIMIT // 1024**2} MiB")
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
         for name in sorted(inputs):

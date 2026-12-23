@@ -87,23 +87,50 @@ def test_a_job_that_never_ran_blocks_it(world, here, capfd):
     assert len(world.calls()) == before
 
 
+def random_file(path, size):
+    path.write_bytes(os.urandom(size))  # incompressible, like a real checkpoint
+
+
 def test_oversized_files_on_the_second_job_stop_everything_before_any_call(world, here, capfd):
     assert cli.main(["race", "count.py", "lr=0.1,0.2"]) == 0
     second = next(a for a in world.store.all() if a.label == "lr=0.2")
-    (outputs(second) / "big.bin").write_bytes(b"\0" * (remote.INPUT_LIMIT + 1))
+    random_file(outputs(second) / "big.bin", 8_000_000)  # 10.7 MB once encoded: too much for Colab too
     before = len(world.calls())
     assert cli.main(["resume", run_id(world)]) == 1
     err = capfd.readouterr().err
-    assert "lr=0.2: its files total 10.0 MiB" in err and "big.bin" in err
+    assert "lr=0.2: its saved files are 8.0 MB" in err and "Colab's 9.5 MB" in err and "big.bin" in err
     assert len(world.calls()) == before
     assert len(world.store.all()) == 2, "no new attempt was made"
+
+
+def test_files_too_big_for_kaggle_move_the_whole_resume_to_colab(world, here, capfd):
+    assert cli.main(["race", "count.py", "lr=0.1,0.2"]) == 0
+    second = next(a for a in world.store.all() if a.label == "lr=0.2")
+    random_file(outputs(second) / "model.bin", 2_000_000)
+    pushes = len(world.calls("kernels", "push"))
+    assert cli.main(["resume", run_id(world)]) == 0
+    err = capfd.readouterr().err
+    assert "lr=0.2 saved 2.0 MB, more than Kaggle's 1.0 MB scripts allow, so not using Kaggle" in err
+    new = [a for a in world.store.all() if a.run_id != run_id(world)]
+    assert len(new) == 2 and {a.service for a in new} == {"colab"}
+    assert len(world.calls("kernels", "push")) == pushes
+    assert all(a.result["metrics"]["count"] == "2" for a in new)
+
+
+def test_an_explicit_service_that_cannot_take_the_files_is_refused(world, here, capfd):
+    assert cli.main(["count.py"]) == 0
+    random_file(outputs(world.store.all()[0]) / "model.bin", 2_000_000)
+    before = len(world.calls())
+    assert cli.main(["resume", run_id(world), "--on", "kaggle"]) == 1
+    assert "more than Kaggle's 1.0 MB" in capfd.readouterr().err
+    assert len(world.calls()) == before
 
 
 def test_symlinks_in_the_saved_files_are_ignored(world, here):
     assert cli.main(["count.py"]) == 0
     first = world.store.all()[0]
     huge = here / "huge.bin"
-    huge.write_bytes(b"\0" * (remote.INPUT_LIMIT + 1))
+    random_file(huge, 12_000_000)
     os.symlink(huge, outputs(first) / "link.bin")
     assert cli.main(["resume", first.run_id]) == 0
     new = [a for a in world.store.all() if a.run_id != first.run_id][0]
@@ -134,8 +161,10 @@ def test_arguments_after_dashes_are_refused(world, here):
         cli.main(["resume", "x", "--", "--lr", "1"])
 
 
-def test_inputs_over_the_limit_are_refused_at_build_time():
-    with pytest.raises(ValueError):
-        remote.build(attempt_id="a", service="kaggle", script_name="t.py", source="",
-                     inputs={"big": b"\0" * (remote.INPUT_LIMIT + 1)})
+def test_build_refuses_a_script_the_service_would_not_take():
+    big = {"big": os.urandom(800_000)}  # about 1.07 MB once encoded
+    with pytest.raises(ValueError, match="Kaggle takes at most 1.0 MB"):
+        remote.build(attempt_id="a", service="kaggle", script_name="t.py", source="", inputs=big)
+    assert remote.build(attempt_id="a", service="colab", script_name="t.py", source="", inputs=big)
+    assert remote.build(attempt_id="a", service="kaggle", script_name="t.py", source="", inputs=big, check_size=False)
     assert 'GPUX_INPUTS = ""' in remote.build(attempt_id="a", service="kaggle", script_name="t.py", source="")

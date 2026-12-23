@@ -67,7 +67,7 @@ if os.path.exists("model.pt"):
 torch.save(model.state_dict(), "model.pt")  # after every epoch
 ```
 
-The run id is in the report card's `gpux resume` tip and in the `runs/` folder name. A race or queue resumes every job with its own files. The files travel inside the script gpux sends, so they must total at most 10 MiB per job (this limit has been tested only against gpux's own stand-ins so far, not yet on the real services); gpux refuses before contacting either service if they do not, and names the largest. Keep the service and time limit, or change them with `--on` and `--time-limit`.
+The run id is in the report card's `gpux resume` tip and in the `runs/` folder name. A race or queue resumes every job with its own files. The files travel inside the script gpux sends, and each service caps that script: Colab at 10 MB, Kaggle at 1 MB (both measured, December 2026). After encoding, that leaves room for about **7 MB of saved files on Colab and 700 KB on Kaggle**. gpux measures before contacting either service: if the files fit Colab only, it uses Colab and says so; if they fit neither, it refuses and names the largest files. Keep the service and time limit, or change them with `--on` and `--time-limit`.
 
 ## Good to know
 
@@ -108,7 +108,7 @@ Records live in `~/.local/state/gpux/`. Results live in `runs/`, in the folder w
 - `gpux a.py b.py c.py` runs several scripts as a queue over both services.
 - `gpux race ... --seeds N` repeats every job over seeds and shows the mean of the seeds that succeeded.
 - Every run opens with how much Kaggle time is left. When a job would leave Kaggle under 3 hours and Colab is available, Colab goes first.
-- `gpux resume <run-id>` continues a finished run from the files it saved, up to 10 MiB per job (limit not yet verified on the real services).
+- `gpux resume <run-id>` continues a finished run from the files it saved: about 7 MB of them on Colab, 700 KB on Kaggle.
 - `--pip` installs packages before the script starts, with its own time. A missing module is named in the report card.
 - `--local` checks a script on your own computer first.
 

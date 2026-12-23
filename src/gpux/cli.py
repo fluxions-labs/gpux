@@ -116,7 +116,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = commands.add_parser(
         "resume", help="run a finished run again, starting from the files it saved",
         description="Each job starts with the files it wrote last time, so a script that saves\n"
-                    "checkpoints continues where the time limit stopped it. Files must total under 10 MB.",
+                    "checkpoints continues where the time limit stopped it. The files travel inside the\n"
+                    "script, so Colab takes about 7 MB of them and Kaggle about 700 KB; gpux checks first.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("run_id")

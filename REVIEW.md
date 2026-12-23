@@ -22,7 +22,7 @@
 | Leaving Kaggle's queue means deleting the notebook, after a last check that it is still queued | Kaggle's CLI has no cancel command | If Kaggle starts the job in the second or two between check and deletion, it might briefly run |
 | Cleanup needs proof, never a name | Deleting is permanent | Some leftovers need a manual look |
 | Official CLIs, not their APIs | They handle sign-in and tokens | Their messages can change, so versions are pinned in the docs |
-| Resume carries files inside the script, at most 10 MiB per job | Same path on both services; nothing new for `clean` to track. Kaggle would otherwise need a dataset per resume | Large checkpoints cannot be continued |
+| Resume carries files inside the script, bound by each service's script size (Colab 10 MB, Kaggle 1 MiB, measured) | Same path on both services; nothing new for `clean` to track. Kaggle would otherwise need a dataset per resume | About 7 MB of checkpoint on Colab, 700 KB on Kaggle |
 | A resume is all or nothing, checked before any service is contacted | A job without a usable checkpoint would silently restart from zero | One unfinished job blocks the others |
 | pip runs before the script's clock, with its own 10 minute budget and marker | The install must not eat the time limit, Colab's launch window or Kaggle's overhead | Every job with `--pip` asks Kaggle for 10 more minutes |
 | A failed install is `setup_failed`, not retried elsewhere | The other service would most likely fail the same install, and a race would lose a worker | A package present on one service only needs `--on` |
@@ -36,6 +36,7 @@
 - If Colab creates a VM but its reply is lost, gpux can point at the likely VM but will not stop it.
 - GPU use is sampled four times a second, so a very short burst can still be missed.
 - `resume` reuses the script as it was when the run started; editing the file does not change what is resumed.
+- An oversized script fails silently on Colab: the kernel never answers, and gpux reports an unclear launch after its window. The size check before sending is what prevents that; the limits are measured, not documented by Google or Kaggle, and could change.
 - The import warning knows a fixed list of preinstalled packages; it can miss or over-warn when the services change.
 
 ## Questions an interviewer might ask

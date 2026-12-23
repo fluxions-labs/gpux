@@ -261,6 +261,7 @@ PUSHED = re.compile(r"Kernel version (\d+) successfully pushed\.\s+.*?(https?://
 STATUS = re.compile(r'has status "(?:KernelWorkerStatus\.)?(\w+)"')
 KAGGLE_REFUSED = re.compile(r"^(400|401|403|429) Client Error\b.*/SaveKernel\b", re.M)
 NOT_FOUND = re.compile(r"^404 Client Error\b", re.M)
+PULL_FORBIDDEN = re.compile(r"^403 Client Error\b.*/GetKernel\b", re.M)
 
 # Raised by the CLI before it sends anything. "Kernel push error:" is left out
 # on purpose: the CLI prints it for any error the server attached to its reply.
@@ -499,6 +500,34 @@ class Kaggle(Backend):
 
     # ---- cleaning up ----
 
+    def notebook_absent(self, notebook: str) -> bool:
+        """Confirm absence in the signed-in owner's notebook list."""
+        args = ["kernels", "list", "--mine", "--page-size", "100", "--format", "json"]
+        target = notebook.lower()
+        token = ""
+        seen = set()
+        while token not in seen:
+            seen.add(token)
+            paging = ["--page-token", token] if token else []
+            reply = self.tool.run(*args, *paging)
+            if reply.code != 0:
+                return False
+            body = reply.out.strip()
+            token = ""
+            if body.startswith("Next Page Token = "):
+                header, _, body = body.partition("\n")
+                token = header.removeprefix("Next Page Token = ").strip()
+            if body.strip() != "Not found":
+                try:
+                    rows = json.loads(body)
+                    if not isinstance(rows, list) or any(row["ref"].lower() == target for row in rows):
+                        return False
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    return False
+            if not token:
+                return True
+        return False
+
     def verify(self, attempt: Attempt) -> Proof:
         account = self.same_account(attempt)
         if not account.ok:
@@ -509,7 +538,9 @@ class Kaggle(Backend):
             return Proof(False, "Kaggle never accepted it")
         pulled = self._pull(attempt.notebook, attempt.version)
         if isinstance(pulled, Reply):
-            if NOT_FOUND.search(pulled.out):
+            # GetKernel can return 403 for a deleted private notebook.
+            missing = NOT_FOUND.search(pulled.out) or PULL_FORBIDDEN.search(pulled.out)
+            if missing and self.notebook_absent(attempt.notebook):
                 return Proof(False, "it no longer exists", gone=True)
             return Proof(False, f"Kaggle did not return it ({tail(pulled.out, 1)})")
         ours = self._is_ours(attempt, *pulled)

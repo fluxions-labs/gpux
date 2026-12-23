@@ -70,6 +70,38 @@ def test_failed_removal_is_offered_again(world, capsys):
     assert world.remote_state("kaggle") == {}
 
 
+def test_notebook_deleted_on_website_stops_appearing(world, capsys):
+    a = world.run("kaggle")
+    world.set_remote_state("kaggle", {})
+    assert cli.main(["clean"]) == 0
+    first = capsys.readouterr()
+    assert f"gone    Kaggle notebook {a.notebook}" in first.out
+    assert "still on your accounts" not in first.err
+    assert world.store.load(a.attempt_id).released
+    assert cli.main(["clean"]) == 0
+    assert "nothing to clean" in capsys.readouterr().err
+    assert not world.calls("delete")
+
+
+def test_forbidden_pull_keeps_notebook_found_on_a_later_page(world, capsys):
+    a = world.run("kaggle")
+    world.set_remote_state("kaggle", {"student/other": {"id": 9}, **world.remote_state("kaggle")})
+    world.scenario(pull_forbidden=True, list_page_size=1)
+    assert cli.main(["clean", "--yes"]) == 1
+    assert f"keep    Kaggle notebook {a.notebook}" in capsys.readouterr().out
+    assert len(world.calls("--mine")) == 2 and not world.calls("delete")
+    assert not world.store.load(a.attempt_id).released
+
+
+def test_forbidden_pull_with_unavailable_listing_keeps_record(world, capsys):
+    a = world.run("kaggle")
+    world.set_remote_state("kaggle", {})
+    world.scenario(list_fails=True)
+    assert cli.main(["clean", "--yes"]) == 1
+    assert f"keep    Kaggle notebook {a.notebook}" in capsys.readouterr().out
+    assert not world.store.load(a.attempt_id).released and not world.calls("delete")
+
+
 def test_unidentified_vm_is_explained_not_stopped(world, capsys):
     world.scenario(new="timeout_allocated")
     world.run("colab")

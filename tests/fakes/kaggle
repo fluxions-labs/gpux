@@ -83,6 +83,8 @@ elif args[:2] == ["kernels", "status"]:
             status = scenario("final_status", "COMPLETE")
     print(f'{args[2]} has status "KernelWorkerStatus.{status}"')
 elif args[:2] == ["kernels", "pull"]:
+    if scenario("pull_forbidden"):
+        http(403, "Forbidden", "GetKernel")
     with state("kaggle") as data:
         book, v = find(data, args[2], "GetKernel")
     here = Path(opt("-p"))
@@ -90,6 +92,19 @@ elif args[:2] == ["kernels", "pull"]:
     ref = "/".join(args[2].split("/")[:2])
     (here / "code.py").write_text(v["source"])
     (here / "kernel-metadata.json").write_text(json.dumps({"id": ref, "id_no": book["id"], "code_file": "code.py"}))
+elif args[:2] == ["kernels", "list"]:
+    assert "--mine" in args and opt("--format") == "json"
+    if scenario("list_fails"):
+        http(500, "Oops", "ListKernels")
+    with state("kaggle") as data:
+        owner = scenario("kaggle_user", "student")
+        refs = [ref for ref in data if ref.startswith(f"{owner}/")]
+    start = int(opt("--page-token") or 0)
+    end = start + int(scenario("list_page_size", opt("--page-size")))
+    if end < len(refs):
+        print(f"Next Page Token = {end}")
+    page = refs[start:end]
+    print(json.dumps([{"ref": ref} for ref in page]) if page else "Not found")
 elif args[:2] == ["kernels", "logs"]:
     with state("kaggle") as data:
         book, v = find(data, args[3], "Logs")

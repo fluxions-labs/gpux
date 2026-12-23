@@ -213,6 +213,7 @@ def test_tips():
     assert "did nothing" in tip(gpus=[idle])
     assert "sat idle" in tip(gpus=[{}, idle])
     assert "mostly waiting" in tip(gpus=[{"avg_util": 10}])
+    assert "larger batch" in tip(gpus=[{"avg_util": 35}, idle])
     assert "nearly full" in tip(gpus=[{"peak_mb": 14500}])
     assert "out of memory" in tip(oom=True, exit_code=1)
     assert "Too short" in tip(seconds=12)

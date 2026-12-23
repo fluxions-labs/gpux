@@ -386,7 +386,9 @@ def clean(store: Store, run_id: str | None, yes: bool) -> int:
         for attempt in removable:
             # release() proves ownership again: things may have changed meanwhile.
             proof = BACKENDS[attempt.service](store).release(attempt)
-            if proof.ok or proof.gone:
+            if proof.gone:
+                print(f"  gone    {what(attempt)}")
+            elif proof.ok:
                 print(f"  removed {what(attempt)}")
             else:
                 print(f"  kept    {what(attempt)}: {proof.reason}")

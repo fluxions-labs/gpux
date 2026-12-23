@@ -68,13 +68,13 @@ def tip(result: dict, service: str) -> str:
         return "The GPU did nothing. Move both the model and the data to 'cuda'."
     if result["seconds"] < 20:
         return "Too short to judge how well the GPU was used."
-    if len(gpus) > 1 and sum(g["max_util"] >= 5 for g in gpus) == 1:
-        return f"{service.capitalize()} gave you {len(gpus)} GPUs and one sat idle. DistributedDataParallel can use both."
     busiest = max(gpus, key=lambda g: g["avg_util"])
     if busiest["peak_mb"] > 0.9 * busiest["total_mb"]:
         return "GPU memory was nearly full. A larger batch would probably fail."
     if busiest["avg_util"] < 40:
         return "The GPU was mostly waiting. Try a larger batch or more DataLoader workers."
+    if len(gpus) > 1 and sum(g["max_util"] >= 5 for g in gpus) == 1:
+        return f"{service.capitalize()} gave you {len(gpus)} GPUs and one sat idle. DistributedDataParallel can use both."
     return "The GPU was kept busy."
 
 

@@ -92,6 +92,12 @@ elif args[0] == "exec":
 elif args[0] == "download":
     endpoint_of(opt("-s"))
     source, target = args[3], args[4]
+    if Path(source).name in scenario("download_fails", []):
+        print("[colab] Download failed: 502 Server Error")
+        sys.exit(1)
+    if Path(source).name in scenario("download_corrupt", []):
+        Path(target).write_bytes(b"not a zip")
+        sys.exit(0)
     if not Path(source).exists():
         print(f"[colab] Download failed: File or directory not found: {source}")
         sys.exit(1)

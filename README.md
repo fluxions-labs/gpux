@@ -57,6 +57,8 @@ Large files in the current folder, such as downloaded datasets, are packed too, 
 
 If a reply gets lost, the job may already be running. Sending it again could run it twice, so gpux moves a job to the other service only when it is **certain** the first one did not start it. Otherwise it says so, and `gpux check` looks again. `check` never starts or stops anything.
 
+The same goes for files. If your script ended but its files could not be downloaded, gpux keeps the machine or notebook, and `gpux check` tries again. On Colab the VM may use compute units until you run `gpux clean`.
+
 ## What `gpux clean` removes
 
 Only what gpux can prove it created: same account, same ID, same source, and on Kaggle no versions besides the one gpux made. It lists everything and asks first. Anything else is kept, with the reason.
@@ -73,7 +75,7 @@ Records live in `~/.local/state/gpux/`. Results live in `runs/`, in the folder w
 | your script's code | It ran. 128 + signal if it was killed |
 | 124 | Time limit reached |
 | 125 | Never started |
-| 123 | Pending, unclear, or the result could not be recovered |
+| 123 | Pending, unclear, or its result or files have not been recovered |
 
 `gpux race` returns 0 if every job succeeded, otherwise 1.
 

@@ -166,16 +166,24 @@ def read_result(folder: Path, attempt_id: str) -> dict | None:
     )
 
 
-def unpack_outputs(folder: Path) -> None:
-    archive = folder / "outputs.zip"
-    if not archive.exists():
-        return
-    try:
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(folder / "outputs")
-        archive.unlink()
-    except (zipfile.BadZipFile, OSError):
-        pass  # keep the archive for the user to inspect
+def unpack_outputs(folder: Path) -> bool:
+    """True once every packed file is in outputs/.
+
+    Files are unpacked beside it first, so a half-finished outputs/ never
+    looks complete.
+    """
+    archive, target, partial = folder / "outputs.zip", folder / "outputs", folder / "outputs.part"
+    if archive.exists():
+        shutil.rmtree(partial, ignore_errors=True)
+        try:
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(partial)
+            shutil.rmtree(target, ignore_errors=True)
+            partial.rename(target)
+            archive.unlink()
+        except (zipfile.BadZipFile, OSError):
+            return False  # keep the archive; the next download replaces it
+    return target.exists()
 
 
 class Backend:
@@ -196,12 +204,37 @@ class Backend:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def apply_result(self, attempt: Attempt, result: dict) -> None:
+    def settle(self, attempt: Attempt, result: dict) -> bool:
+        """Record the wrapper's report. True if the attempt is now complete.
+
+        An attempt is finished only when its files have arrived too. Until then
+        the remote copy is the only one, so it must stay reachable.
+        """
         if result.get("status") == "not_started":
             reason = "the machine had no GPU" if result.get("reason") == "no_gpu" else "it was not started"
             self.store.move(attempt, launch=st.NOT_STARTED, result=result, detail=reason)
-        else:
+            return True
+        if unpack_outputs(self.folder(attempt)) or not result.get("files"):
             self.store.move(attempt, launch=st.FINISHED, result=result, detail="")
+            return True
+        self.store.move(
+            attempt,
+            launch=attempt.launch if attempt.launch == st.LOST else st.STARTED,
+            result=result,
+            detail="its files could not be downloaded yet",
+        )
+        return False
+
+    def close(self, attempt: Attempt, why: str) -> None:
+        """The remote copy is gone: settle with whatever is on this computer."""
+        result = attempt.result or read_result(self.folder(attempt), attempt.attempt_id)
+        if not attempt.settled:
+            if result and not self.settle(attempt, result):
+                result = {**result, "complete": False, "download_failed": True}
+                self.store.move(attempt, launch=st.FINISHED, result=result, detail="")
+            elif not result and st.LOST in st.LAUNCH_MOVES[attempt.launch]:
+                self.store.move(attempt, launch=st.LOST, detail=why)
+        self.store.move(attempt, released=True, release_error="")
 
     def same_account(self, attempt: Attempt) -> Proof:
         try:
@@ -445,9 +478,8 @@ class Kaggle(Backend):
             (folder / "log.txt").write_text(plain_log(saved.read_text(errors="replace")))
             saved.unlink()
         result = read_result(folder, attempt.attempt_id)
-        unpack_outputs(folder)
         if result:
-            self.apply_result(attempt, result)
+            self.settle(attempt, result)
         elif reply.code == 0:
             self.store.move(attempt, launch=st.LOST, detail="the outcome could not be recovered")
         else:
@@ -494,7 +526,7 @@ class Kaggle(Backend):
     def release(self, attempt: Attempt) -> Proof:
         proof = self.verify(attempt)
         if proof.gone:
-            self.store.move(attempt, released=True, release_error="")
+            self.close(attempt, "its notebook is gone and left no result")
             return proof
         if not proof.ok:
             self.store.move(attempt, release_error=proof.reason)
@@ -503,7 +535,7 @@ class Kaggle(Backend):
         if reply.code != 0:
             self.store.move(attempt, release_error=tail(reply.out) or "no reply")
             return Proof(False, f"Kaggle did not confirm the deletion ({attempt.release_error})")
-        self.store.move(attempt, released=True, release_error="")
+        self.close(attempt, "it was removed before its result was collected")
         return Proof(True, "deleted")
 
 
@@ -694,12 +726,12 @@ class Colab(Backend):
             return
         say("Colab machine is ready")
         self.launch(attempt, payload, log)
-        if self.cancel.is_set() and not attempt.settled:
+        if self.cancel.is_set() and not attempt.settled and not attempt.result:
             if attempt.launch == st.SENDING:
                 self.store.move(attempt, launch=st.LAUNCH_UNKNOWN)
             self.store.move(attempt, launch=st.LOST, detail="you stopped it")
-        # Only stop the VM once the script is known to have ended, or its time
-        # is long over. An unclear launch might still be working.
+        # Only stop the VM once the script has ended and its files are here, or
+        # its time is long over. An unclear launch might still be working.
         if attempt.launch in (st.FINISHED, st.NOT_STARTED, st.LOST):
             self.release(attempt)
 
@@ -762,6 +794,8 @@ class Colab(Backend):
                 )
                 return
         while not self.collect(attempt):
+            if attempt.result:
+                return  # the script ended; only its files are missing
             if finish_by is None or time.monotonic() >= finish_by:
                 self.store.move(attempt, launch=st.LOST, detail="the outcome could not be recovered")
                 return
@@ -779,19 +813,20 @@ class Colab(Backend):
         return True
 
     def collect(self, attempt: Attempt) -> bool:
-        """True once the wrapper's report is in hand."""
+        """True once the wrapper's report and any files are in hand."""
         folder = self.folder(attempt)
         self._fetch(attempt, "result.json")
         result = read_result(folder, attempt.attempt_id)
         if not result:
             return False
-        if result.get("files"):
-            got = self._fetch(attempt, "outputs.zip") or self._fetch(attempt, "outputs.zip")
-            if not got:
-                result = {**result, "complete": False, "download_failed": True}
-        unpack_outputs(folder)
-        self.apply_result(attempt, result)
-        return True
+        for tries in range(1, 4):
+            if result.get("files"):
+                self._fetch(attempt, "outputs.zip")
+            if self.settle(attempt, result):
+                return True
+            if tries == 3 or self.cancel.wait(self.poll * tries):
+                break
+        return False
 
     def check(self, attempt: Attempt, say: Say) -> None:
         if attempt.submit == st.UNKNOWN and not self.reconcile(attempt):
@@ -805,8 +840,8 @@ class Colab(Backend):
             self.store.move(attempt, detail="the VM was created, but the script was never sent")
             return
         if attempt.endpoint not in self.sessions():
-            self.store.move(attempt, launch=st.LOST, detail="the VM is gone and left no result", released=True)
-        elif not self.collect(attempt):
+            self.close(attempt, "the VM is gone and left no result")
+        elif not self.collect(attempt) and not attempt.result:
             self.store.move(attempt, detail="no result yet; the VM is still up")
 
     # ---- cleaning up ----
@@ -840,7 +875,7 @@ class Colab(Backend):
             except ServiceProblem as e:
                 proof = Proof(False, f"could not confirm that it stopped ({e})")
         if proof.ok or proof.gone:
-            self.store.move(attempt, released=True, release_error="")
+            self.close(attempt, "it was removed before its result was collected")
         else:
             self.store.move(attempt, release_error=proof.reason)
         return proof

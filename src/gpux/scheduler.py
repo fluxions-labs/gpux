@@ -364,7 +364,7 @@ def clean(store: Store, run_id: str | None, yes: bool) -> int:
                 removable.append(attempt)
             elif proof.gone:
                 print(f"  gone    {what(attempt)}")
-                store.move(attempt, released=True, release_error="")
+                BACKENDS[attempt.service](store).close(attempt, "it is gone and left no result")
             else:
                 print(f"  keep    {what(attempt)}: {proof.reason}")
                 show_manual_steps(store, attempt)
@@ -373,6 +373,8 @@ def clean(store: Store, run_id: str | None, yes: bool) -> int:
             return 1 if kept else 0
         if any(a.service == "kaggle" for a in removable):
             print("Deleting a Kaggle notebook removes its saved output too. Copies in runs/ stay.")
+        if any(a.result and not a.settled for a in removable):
+            print("Some files have not been downloaded, and removing now would lose them. Try gpux check first.")
         if not yes:
             try:
                 answer = input(f"Remove {'this' if len(removable) == 1 else f'these {len(removable)}'}? [y/N] ")

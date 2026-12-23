@@ -108,6 +108,8 @@ elif args[:2] == ["kernels", "output"]:
     f = folder("kaggle", attempt_of(v["source"]))
     if not scenario("no_result"):
         for name in ("result.json", "outputs.zip", "started.json"):
+            if name == "outputs.zip" and scenario("output_partial"):
+                http(500, "Oops", "ListKernelSessionOutput")
             if (f / name).exists():
                 shutil.copy(f / name, here / name)
         raw = (f / "raw.log").read_text() if (f / "raw.log").exists() else ""

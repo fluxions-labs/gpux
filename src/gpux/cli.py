@@ -19,7 +19,7 @@ exit codes:
   the script's own code when it ran (128 + signal if it was killed)
   124  the time limit was reached
   125  the job never started
-  123  pending, unclear, or the result could not be recovered; see gpux check
+  123  pending, unclear, or its result or files are not here yet; see gpux check
 """
 
 

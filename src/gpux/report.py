@@ -35,6 +35,8 @@ def describe(attempt: Attempt) -> str:
         if r["timed_out"]:
             return "stopped at the time limit"
         return "finished" if r["exit_code"] == 0 else f"script exited with code {r['exit_code']}"
+    if attempt.result and attempt.launch == st.STARTED:
+        return f"script exited with code {attempt.result['exit_code']}, but {attempt.detail}"
     words = {
         st.QUEUED: "waiting on Kaggle",
         st.STARTED: "running, or its result has not been collected",
@@ -141,6 +143,8 @@ def race_table(results: list[tuple[str, Attempt | None]]) -> str:
     for column, name in enumerate(metrics, start=3):
         values = {}
         for i, row in enumerate(rows[1:], start=1):
+            if exit_code(results[i - 1][1]) != 0:
+                continue  # a job that failed cannot win
             try:
                 value = float(row[column])
             except ValueError:

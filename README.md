@@ -1,6 +1,38 @@
+<p align="center">
+  <img src="docs/demo.gif" alt="gpux trying three learning rates on a free Colab GPU and marking the best one" width="820">
+</p>
+
 # gpux
 
-Run a Python script on your own Colab and Kaggle GPUs from the terminal, and see what the GPU actually did.
+**Run any Python script on a free GPU with one command.**
+
+[![CI](https://github.com/mrinalchaturvedi27/gpux/actions/workflows/ci.yml/badge.svg)](https://github.com/mrinalchaturvedi27/gpux/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Try it in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mrinalchaturvedi27/gpux/blob/main/examples/try_gpux.ipynb)
+
+gpux sends your script to your own Colab and Kaggle accounts, brings the results back, and shows what the GPU actually did. The recording above is a real run on a free Colab GPU, with the waiting shortened.
+
+## Install
+
+```
+pipx install git+https://github.com/mrinalchaturvedi27/gpux && gpux setup
+```
+
+`gpux setup` offers to install Colab's and Kaggle's own command-line tools and signs you in. Then:
+
+```
+gpux train.py
+```
+
+No [pipx](https://pipx.pypa.io) yet? `brew install pipx` or `sudo apt install pipx`, then `pipx ensurepath` and open a new terminal. You need macOS or Linux (Colab's tool does not support Windows) and your own Google and Kaggle accounts. To look around first, the [browser demo](https://colab.research.google.com/github/mrinalchaturvedi27/gpux/blob/main/examples/try_gpux.ipynb) needs no installation; it runs gpux's local check, not a remote GPU job.
+
+- **Colab sign-in:** tick **Select all** on Google's permission screen. Without it, sign-in looks fine but Colab refuses every request.
+- **Kaggle GPUs** need a phone-verified account: https://www.kaggle.com/settings
+- gpux runs on Python 3.10+. Colab's tool needs 3.12+ and Kaggle's 3.11+. pipx keeps all three apart, and `gpux setup` picks a newer Python for them if you have one.
+- To install the tools yourself: `pipx install google-colab-cli` and `pipx install kaggle`.
+- Tested with Colab CLI 0.8.1 and Kaggle CLI 2.2.6.
+
+## Commands
 
 ```
 gpux setup                         check sign-ins, fix what is missing
@@ -9,28 +41,14 @@ gpux a.py b.py c.py                run several scripts, sharing both GPUs
 gpux race train.py lr=0.1,0.01     try several values on both services at once
 gpux race train.py --seeds 5       repeat a run with --seed 0..4 and see the mean
 gpux resume <run-id>               continue a run from the files it saved
+gpux quota                         see how much GPU time is left
 gpux check                         look again at unfinished runs
 gpux clean                         remove what gpux left on your accounts
 ```
 
-## Install
-
-You need macOS or Linux (Colab's tool does not support Windows), [pipx](https://pipx.pypa.io), and your own Google and Kaggle accounts.
-
-```
-pipx ensurepath        # once, then open a new terminal
-pipx install google-colab-cli
-pipx install kaggle
-pipx install /path/to/gpu-harness
-gpux setup
-```
-
-- **Colab sign-in:** tick **Select all** on Google's permission screen. Without it, sign-in looks fine but Colab refuses every request.
-- **Kaggle GPUs** need a phone-verified account: https://www.kaggle.com/settings
-- gpux runs on Python 3.10+. Colab's tool needs 3.12+ and Kaggle's 3.11+. pipx keeps all three apart; use `pipx install --python python3.13 ...` if your default Python is older.
-- Tested with Colab CLI 0.8.1 and Kaggle CLI 2.2.6.
-
 ## Your first run
+
+The example is in this repository: `git clone https://github.com/mrinalchaturvedi27/gpux && cd gpux`.
 
 ```
 gpux examples/digits.py
@@ -103,20 +121,10 @@ Records live in `~/.local/state/gpux/`. Results live in `runs/`, in the folder w
 
 `gpux race` returns 0 if every job succeeded, otherwise 1.
 
-## What changed in v2
+## Contributing
 
-- `gpux a.py b.py c.py` runs several scripts as a queue over both services.
-- `gpux race ... --seeds N` repeats every job over seeds and shows the mean of the seeds that succeeded.
-- Every run opens with how much Kaggle time is left. When a job would leave Kaggle under 3 hours and Colab is available, Colab goes first.
-- `gpux resume <run-id>` continues a finished run from the files it saved: about 7 MB of them on Colab, 700 KB on Kaggle.
-- `--pip` installs packages before the script starts, with its own time. A missing module is named in the report card.
-- `--local` checks a script on your own computer first.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers setup, tests and pull requests. The tests use stand-ins for both services, so they need no account. What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
-## Development
+## License
 
-```
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-.venv/bin/python -m pytest -n 4
-```
-
-The tests use stand-ins for both services (`tests/fakes/`), so they need no account and no internet.
+[MIT](LICENSE)

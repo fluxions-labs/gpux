@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import re
 import sys
 from pathlib import Path
@@ -43,6 +44,16 @@ def setting(text: str) -> tuple[str, str]:
     return name, value
 
 
+def sweep(text: str) -> tuple[str, list[str]]:
+    name, equals, values = text.partition("=")
+    parts = [v.strip() for v in values.split(",")]
+    if not equals or not re.fullmatch(r"[A-Za-z][\w-]*", name) or not all(parts):
+        raise argparse.ArgumentTypeError(f"{text!r} is not like lr=0.1,0.01")
+    if len(set(parts)) < len(parts):
+        raise argparse.ArgumentTypeError(f"{text!r} repeats a value")
+    return name, parts
+
+
 def add_job_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("script", help="a Python file on this computer")
     p.add_argument("--on", choices=["auto", "kaggle", "colab"], default="auto",
@@ -73,6 +84,17 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=EXIT_CODES, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     add_job_options(p)
+    p = commands.add_parser(
+        "race", help="try several values of one setting, on both services at once",
+        usage="gpux race [options] script.py lr=0.1,0.01 [-- script arguments]",
+        description="Each value becomes one job, passed to the script as --lr 0.1 and so on.\n"
+                    'Print "GPUX_METRIC accuracy=0.97" in the script to compare results.',
+        epilog="exit codes: 0 if every job succeeded, otherwise 1",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add_job_options(p)
+    p.add_argument("sweep", nargs="?", type=sweep, metavar="NAME=A,B,C", help="the values to try")
+    p.add_argument("--vary", type=sweep, metavar="NAME=A,B,C", help="same as the positional form")
     p = commands.add_parser("check", help="look again at unfinished runs, without starting anything")
     p.add_argument("run_id", nargs="?")
     return parser
@@ -114,8 +136,10 @@ def main(argv: list[str] | None = None) -> int:
         argv.insert(0, "run")
     parser = build_parser()
     args = parser.parse_args(argv)
-    if extra and args.command != "run":
-        parser.error("script arguments after -- only make sense with run")
+    if extra and args.command not in ("run", "race"):
+        parser.error("script arguments after -- only make sense with run and race")
+    if args.command == "race" and (args.sweep is None) == (args.vary is None):
+        parser.error("give one setting to vary, for example: gpux race train.py lr=0.1,0.01")
 
     store = Store()
     try:
@@ -127,6 +151,12 @@ def main(argv: list[str] | None = None) -> int:
             return scheduler.check(store, args.run_id)
         job = make_job(parser, args, extra)
         services = ["kaggle", "colab"] if args.on == "auto" else [args.on]
+        if args.command == "race":
+            name, values = args.sweep or args.vary
+            jobs = [
+                dataclasses.replace(job, args=[*job.args, f"--{name}", v], label=f"{name}={v}") for v in values
+            ]
+            return scheduler.race(store, jobs, services)
         return scheduler.run(store, job, services)
     except ServiceProblem as e:
         scheduler.say(str(e))

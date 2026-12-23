@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -193,6 +194,102 @@ def run(store: Store, job: Job, services: list[str]) -> int:
     else:
         explain_leftover(attempt)
     return 130 if interrupted else report.exit_code(attempt)
+
+
+class Race:
+    """Several jobs shared between the services, one at a time on each.
+
+    A service leaves the race when it refuses a job, or when one of its jobs
+    ends up pending or unclear. Refused jobs go back in the queue; unclear ones
+    do not, because they may already be running.
+    """
+
+    def __init__(self, store: Store, jobs: list[Job], services: list[str], run_id: str, run_dir: Path, cancel):
+        self.store, self.services, self.cancel = store, services, cancel
+        self.run_id, self.run_dir = run_id, run_dir
+        self.waiting = deque(jobs)
+        self.active = 0
+        self.changed = threading.Condition()
+        self.attempts: dict[str, Attempt] = {}  # latest attempt for each label
+        self.failure: BaseException | None = None
+
+    def next_job(self) -> Job | None:
+        """Wait while the queue is empty but another service might hand a job back."""
+        with self.changed:
+            while not self.waiting and self.active and not self.cancel.is_set():
+                self.changed.wait(0.5)
+            if not self.waiting or self.cancel.is_set():
+                return None
+            self.active += 1
+            return self.waiting.popleft()
+
+    def done(self, job: Job | None = None) -> None:
+        with self.changed:
+            self.active -= 1
+            if job:
+                self.waiting.appendleft(job)
+            self.changed.notify_all()
+
+    def work(self, name: str) -> None:
+        backend = BACKENDS[name](self.store, self.cancel)
+        while job := self.next_job():
+            give_back = None
+            try:
+                tag = f"{job.label} on {backend.label}"
+                problem = why_not(backend, job)
+                if problem:
+                    say(f"{backend.label} is leaving the race: {problem}")
+                    give_back = job
+                    return
+                units = ", which may use compute units" if name == "colab" and job.need_gpu else ""
+                say(f"{tag}{units}")
+                attempt, payload = make_attempt(backend, job, self.run_id, self.run_dir)
+                self.attempts[job.label] = attempt
+                execute(backend, attempt, payload,
+                        lambda t, tag=tag: say(f"[{tag}] {t}"),
+                        lambda t, tag=tag: log(f"[{tag}] {t}"))
+                say(f"[{tag}] {report.describe(attempt)}")
+                if attempt.may_retry:
+                    say(f"{backend.label} is leaving the race")
+                    give_back = job
+                    return
+                if attempt.launch not in (st.FINISHED, st.LOST):
+                    say(f"{backend.label} takes no more jobs until this one is settled")
+                    return
+            except BaseException as e:
+                self.failure = self.failure or e
+                self.cancel.set()
+                return
+            finally:
+                self.done(give_back)
+
+    def run(self) -> None:
+        workers = [threading.Thread(target=self.work, args=(s,), daemon=True) for s in self.services]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        if self.failure:
+            raise self.failure
+
+
+def race(store: Store, jobs: list[Job], services: list[str]) -> int:
+    run_id = new_run_id()
+    run_dir = Path.cwd() / "runs" / run_id
+    cancel = threading.Event()
+    contest = Race(store, jobs, services, run_id, run_dir, cancel)
+    with store.lock_run(run_id):
+        interrupted = supervise(contest.run, cancel)
+    results = [(job.label, contest.attempts.get(job.label)) for job in jobs]
+    table = report.race_table(results)
+    if run_dir.exists():
+        (run_dir / "race.txt").write_text(table + "\n")
+    print(table)
+    if any(a and a.unfinished for _, a in results):
+        say(f"some jobs are unsettled. Look again: gpux check {run_id}")
+    if interrupted:
+        return 130
+    return 0 if all(a and report.exit_code(a) == 0 for _, a in results) else 1
 
 
 def check(store: Store, run_id: str | None) -> int:

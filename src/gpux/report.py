@@ -98,3 +98,64 @@ def card(attempt: Attempt, label: str) -> str:
     if advice:
         rows.append(("Tip", advice))
     return "\n".join(f"  {name:<8}{text}" for name, text in rows)
+
+
+def _best(name: str, values: dict[int, float]) -> int | None:
+    """Row with the best value, when the metric's name says which way is better."""
+    if len(values) < 2:
+        return None
+    if any(w in name.lower() for w in ("loss", "error", "err", "mse", "mae")):
+        return min(values, key=values.get)
+    if any(w in name.lower() for w in ("acc", "f1", "auc", "score", "reward")):
+        return max(values, key=values.get)
+    return None
+
+
+def overlap(attempts: list[Attempt]) -> float:
+    """Seconds during which scripts were running on two services at once."""
+    spans = [
+        (a.service, a.result["started_at"], a.result["started_at"] + a.result["seconds"])
+        for a in attempts
+        if a.launch == st.FINISHED
+    ]
+    return sum(
+        max(0.0, min(e1, e2) - max(b1, b2))
+        for s1, b1, e1 in spans
+        for s2, b2, e2 in spans
+        if s1 == "colab" and s2 == "kaggle"
+    )
+
+
+def race_table(results: list[tuple[str, Attempt | None]]) -> str:
+    finished = [a for _, a in results if a and a.launch == st.FINISHED]
+    metrics = list(dict.fromkeys(m for a in finished for m in a.result["metrics"]))
+    rows = [["Job", "Ran on", "Time", *metrics, "Result"]]
+    for label, a in results:
+        if a is None:
+            rows.append([label, "-", "-", *("-" for _ in metrics), "not started"])
+        elif a.launch == st.FINISHED:
+            rows.append([label, a.service.capitalize(), duration(a.result["seconds"]),
+                         *(a.result["metrics"].get(m, "-") for m in metrics), describe(a)])
+        else:
+            rows.append([label, a.service.capitalize(), "-", *("-" for _ in metrics), describe(a)])
+    for column, name in enumerate(metrics, start=3):
+        values = {}
+        for i, row in enumerate(rows[1:], start=1):
+            try:
+                value = float(row[column])
+            except ValueError:
+                continue
+            if value == value:  # skip NaN
+                values[i] = value
+        best = _best(name, values)
+        if best is not None:
+            rows[best][column] += " *"
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    lines = ["  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+    lines.insert(1, "  ".join("-" * w for w in widths))
+    if any(" *" in c for r in rows for c in r):
+        lines.append("* best")
+    together = overlap(finished)
+    if together >= 1:
+        lines.append(f"Both services were working at the same time for {duration(together)}.")
+    return "\n".join(lines)

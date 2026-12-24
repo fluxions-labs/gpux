@@ -17,9 +17,9 @@ dependencies = []
 dev = ["pytest>=8", "pytest-xdist>=3", "ruff==0.17.*", "mypy>=1.18"]
 
 [project.urls]
-Homepage = "https://github.com/mrinalchaturvedi27/gpux"
-Issues = "https://github.com/mrinalchaturvedi27/gpux/issues"
-Changelog = "https://github.com/mrinalchaturvedi27/gpux/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/fluxions-labs/gpux"
+Issues = "https://github.com/fluxions-labs/gpux/issues"
+Changelog = "https://github.com/fluxions-labs/gpux/blob/main/CHANGELOG.md"
 
 [project.scripts]
 gpux = "gpux.cli:main"

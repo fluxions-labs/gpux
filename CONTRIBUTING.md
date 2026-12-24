@@ -5,7 +5,7 @@ You need Python 3.10+ on macOS or Linux. You do **not** need a Google or Kaggle 
 ## Set up
 
 ```
-git clone https://github.com/mrinalchaturvedi27/gpux
+git clone https://github.com/fluxions-labs/gpux
 cd gpux
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
@@ -34,4 +34,4 @@ One rule matters more than the rest: **gpux sends a job again only when it is ce
 3. Add a test that fails without your change.
 4. Say in the pull request what changed and why. If you tried it on the real services, say which.
 
-New here? Look for issues labelled [good first issue](https://github.com/mrinalchaturvedi27/gpux/labels/good%20first%20issue).
+New here? Look for issues labelled [good first issue](https://github.com/fluxions-labs/gpux/labels/good%20first%20issue).

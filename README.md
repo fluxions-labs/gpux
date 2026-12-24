@@ -1,13 +1,13 @@
-![gpux comparing three learning rates on a Colab GPU](https://raw.githubusercontent.com/mrinalchaturvedi27/gpux/main/docs/demo.gif)
+![gpux comparing three learning rates on a Colab GPU](https://raw.githubusercontent.com/fluxions-labs/gpux/main/docs/demo.gif)
 
 # gpux
 
 **Run any Python script on a free GPU with one command.**
 
-[![CI](https://github.com/mrinalchaturvedi27/gpux/actions/workflows/ci.yml/badge.svg)](https://github.com/mrinalchaturvedi27/gpux/actions/workflows/ci.yml)
+[![CI](https://github.com/fluxions-labs/gpux/actions/workflows/ci.yml/badge.svg)](https://github.com/fluxions-labs/gpux/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/gpux-cli)](https://pypi.org/project/gpux-cli/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/mrinalchaturvedi27/gpux/blob/main/LICENSE)
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mrinalchaturvedi27/gpux/blob/main/examples/try_gpux.ipynb)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/fluxions-labs/gpux/blob/main/LICENSE)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/fluxions-labs/gpux/blob/main/examples/try_gpux.ipynb)
 
 `gpux` runs a single-file Python script on your own free Colab or Kaggle GPUs from the terminal. It streams logs, brings output files back to `runs/`, and reports how busy the GPU was.
 
@@ -50,7 +50,7 @@ gpux train.py -- --lr 0.01
 gpux race train.py lr=1,0.1,0.01
 ```
 
-Output from racing [examples/digits.py](https://github.com/mrinalchaturvedi27/gpux/blob/main/examples/digits.py) with `lr=1,0.1,0.01 --on colab`:
+Output from racing [examples/digits.py](https://github.com/fluxions-labs/gpux/blob/main/examples/digits.py) with `lr=1,0.1,0.01 --on colab`:
 
 ```text
 Job      Ran on  Time  accuracy  Result
@@ -90,6 +90,15 @@ To try it yourself, clone this repository and run `gpux examples/digits.py`.
 
 ## How it works
 
+```mermaid
+flowchart LR
+    S[Your script] --> G[gpux]
+    G -->|official CLI| C[Colab GPU]
+    G -->|official CLI| K[Kaggle GPU]
+    C --> R[Logs, files and GPU report in runs/]
+    K --> R
+```
+
 gpux uses the official Colab and Kaggle command-line tools, signed in to your own accounts. It sends your script to whichever service can take it, follows the logs, and downloads the results to `runs/` on your computer. With several jobs, both services work at once, each taking the next job when it is free.
 
 ## Good to know
@@ -113,10 +122,12 @@ gpux uses the official Colab and Kaggle command-line tools, signed in to your ow
 
 </details>
 
+gpux is maintained by [Fluxions Labs](https://github.com/fluxions-labs).
+
 ## Contributing
 
-See [CONTRIBUTING.md](https://github.com/mrinalchaturvedi27/gpux/blob/main/CONTRIBUTING.md) for setup and tests, which need no Colab or Kaggle account. Release history is in [CHANGELOG.md](https://github.com/mrinalchaturvedi27/gpux/blob/main/CHANGELOG.md).
+See [CONTRIBUTING.md](https://github.com/fluxions-labs/gpux/blob/main/CONTRIBUTING.md) for setup and tests, which need no Colab or Kaggle account. Release history is in [CHANGELOG.md](https://github.com/fluxions-labs/gpux/blob/main/CHANGELOG.md).
 
 ## License
 
-[MIT](https://github.com/mrinalchaturvedi27/gpux/blob/main/LICENSE)
+[MIT](https://github.com/fluxions-labs/gpux/blob/main/LICENSE)
